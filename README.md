@@ -1,0 +1,161 @@
+# Qwen4-35B-A3B Colab G4 极速多模态启动器
+
+面向 **Google Colab G4 (`RTX PRO 6000 Blackwell 96GB`)** 的通用大模型一键部署与本机 CLI 工具。默认开箱即用 **`Infernix`（`NVFP4-Dense8` + `DFlash2` 投机解码 + `INT8 KV Cache` + 1M 原生上下文 + 8 路并发 + 无损视觉识图）**，同时支持自动识别 Hugging Face 任意魔改版仓库的 **`llama.cpp` (GGUF)** 与 **`vLLM` (Safetensors)**，并通过内置安全反代暴露统一的 OpenAI / Anthropic 兼容公网端点。
+
+---
+
+## 核心特性
+
+- **三引擎自动识别**（`engine: "auto"`）：
+  - 含 `.infernix` / `.ninfer` → **Infernix**（自动检测并安装 CUDA 13.4+ Toolkit，编译 `sm_120a` Release，开启 `DFlash2` 投机解码、`Prefix Cache`、`INT8 KV`、`1M` 上下文与最高 `8` 路并发）。
+  - 含 `.gguf` → **llama.cpp**（自动匹配 CUDA 版本预编译包，自动拉取主权重与 `mmproj` 视觉编码器）。
+  - 其他权重 → **vLLM**（直接托管原始 / FP8 / AWQ 权重）。
+- **内置轻量安全反代**：
+  - 统一 `Authorization: Bearer <api_key>` 与 `x-api-key` 鉴权，自动屏蔽 `/metrics`（返回 `403`）。
+  - 支持自定义简洁 **`model_alias`**（默认对外暴露 `Qwen4-35B-A3B`，自动双向映射后端真实模型名）。
+  - **强制开启思考模式（Think）**：兼容 OpenAI Chat、OpenAI Responses、Anthropic Messages 三种协议，未传或传 `off`/`none` 时自动兜底为 `low`，其他等级自动映射。
+- **双使用模式**：既可直接在 Google Colab 网页运行 `colab_llm_launcher.ipynb`，也可在本机通过零依赖 Node.js CLI 一键抢卡、部署、对话、识图与释放实例。
+
+---
+
+## 方式一：Google Colab Notebook 一键运行（最简单）
+
+1. 将仓库中的 [`colab_llm_launcher.ipynb`](./colab_llm_launcher.ipynb) 上传到 Google Drive 并用 Google Colab 打开。
+2. 右上角「更改运行时类型」选择 **G4 GPU**（推荐）。
+3. 在第 1 个 Cell 的 `#@param` 表单中按需填写：
+   - `MODEL_REPO`：默认 `yanauto/Qwen4-35B-A3B-Heretic-NVFP4-Dense8-Infernix`
+   - `MODEL_ALIAS`：默认 `Qwen4-35B-A3B`
+   - `API_KEY`：建议填入固定密钥（留空则每次随机生成）
+   - `CLOUDFLARED_TOKEN` 与 `CLOUDFLARED_PUBLIC_URL`：填入你自己的 Cloudflare Zero Trust 固定域名隧道（留空则尝试免注册临时隧道）
+4. 点击 **「全部运行」**，等待自动环境配置与模型加载完成后，输出区域会打印可直接填入客户端的 **API Base** 与 **API Key**。
+
+---
+
+## 方式二：本机 CLI 一键抢卡与控制
+
+### 1. 前置准备
+
+- **Node.js 20+**（本工具本机端零第三方 npm 依赖）
+- 已安装并登录 **`agy-colab-panel`** 算力面板（用于复用 Colab OAuth 登录态、后台抢卡队列、保活与 Proxy）
+- **公网隧道（推荐 Cloudflare 固定域名隧道）**：
+  - 在 Cloudflare Zero Trust 控制台（Networks → Tunnels）创建一个 Cloudflared 隧道，添加 Public Hostname（例如 `https://llm.example.com` 指向 `http://127.0.0.1:8000`），并复制 Tunnel Token。
+
+### 2. 创建本地配置 `config.local.json`
+
+复制 [`config.example.json`](./config.example.json) 为 `config.local.json`（已加入 `.gitignore`，不会被提交）：
+
+```json
+{
+  "api_key": "sk-colab-your-fixed-key",
+  "tunnel": "cloudflare",
+  "cloudflared_token": "your-cloudflare-tunnel-token",
+  "cloudflared_public_url": "https://llm.example.com"
+}
+```
+
+> 如需访问 Hugging Face 上的受限（Gated）仓库，可在 `config.local.json` 中额外添加 `"hf_token": "hf_xxx"`。
+
+### 3. 常用命令
+
+```powershell
+# 1) 一键抢 G4 实例并部署默认模型（Infernix + NVFP4 + DFlash2 + 1M 上下文 + 8 路并发）
+node launcher.mjs start
+
+# 2) 查看当前 CU 余额、活跃实例与隧道在线探活
+node launcher.mjs status
+
+# 3) 本机命令行文本对话与多模态识图测试
+node launcher.mjs chat "用一句话介绍你自己"
+node launcher.mjs chat "描述这张图片的内容" --image .\demo.png
+
+# 4) 用完释放 Colab 实例（重要：避免持续消耗 CU）
+node launcher.mjs stop
+```
+
+### 4. 切换其他 Hugging Face 魔改模型
+
+```powershell
+# 示例 A：切换其他 GGUF 模型（自动识别走 llama.cpp）
+node launcher.mjs start --repo owner/Qwen4-35B-A3B-Custom-GGUF --quant Q6_K --ctx 1048576 --alias Qwen4-Custom
+
+# 示例 B：如果 GGUF 仓库未打包 mmproj，可借用上游视觉编码器
+node launcher.mjs start --repo owner/text-only-GGUF --quant Q6_K --fallback-mmproj unsloth/Qwen4-35B-A3B-GGUF
+
+# 示例 C：通过 --hf-token 拉取 Gated 仓库
+node launcher.mjs start --repo owner/gated-model-repo --hf-token hf_xxx
+```
+
+### 5. CLI 参数速查
+
+| 参数 | 说明 | 默认值 |
+| :--- | :--- | :--- |
+| `--repo <id>` | Hugging Face 模型仓库 ID | `yanauto/Qwen4-35B-A3B-Heretic-NVFP4-Dense8-Infernix` |
+| `--alias <name>` | 对外暴露的模型名 | `Qwen4-35B-A3B` |
+| `--engine <name>` | 强制指定引擎 (`auto` / `infernix` / `llama.cpp` / `vllm`) | `auto` |
+| `--concurrency <n>` | Infernix 并发数（1–8） | `8` |
+| `--quant <str>` | GGUF 量化文件名关键词 | `Q6_K` |
+| `--ctx <n>` | 上下文长度（llama.cpp / vLLM） | `1048576` |
+| `--kv <type>` | llama.cpp KV Cache 量化 (`q8_0` / `q4_0` / `f16`) | `q8_0` |
+| `--wait-min <n>` | 排队抢卡最大等待分钟数 | `120` |
+| `--api-key <key>` | 固定 Bearer / x-api-key 鉴权密钥 | 配置文件或随机生成 |
+| `--cf-token` / `--cf-url` | 覆盖 Cloudflare Tunnel Token 与公网域名 | 读取配置 |
+
+---
+
+## 支持的 API 协议与客户端接入
+
+启动后，公网端点同时支持以下协议（以 `https://llm.example.com` 为例）：
+
+| 协议 | 端点 | 适用客户端 |
+| :--- | :--- | :--- |
+| **OpenAI Chat Completions** | `POST https://llm.example.com/v1/chat/completions` | Cherry Studio、ChatBox、Open WebUI、Cline、Roo Code |
+| **OpenAI Responses** | `POST https://llm.example.com/v1/responses` | Codex CLI、新版 OpenAI Agents SDK |
+| **Anthropic Messages** | `POST https://llm.example.com/v1/messages` | **Claude Code** 等 Anthropic 协议客户端 |
+| **OpenAI Completions** | `POST https://llm.example.com/v1/completions` | 传统代码补全 / FIM 插件 |
+| **模型列表与健康检查** | `GET /v1/models`、`GET /health` | 通用客户端自动发现 |
+
+### Claude Code 接入示例
+
+```powershell
+$env:ANTHROPIC_BASE_URL = "https://llm.example.com"
+$env:ANTHROPIC_API_KEY  = "sk-colab-your-fixed-key"
+```
+
+### 思考深度（Reasoning Effort）自动映射规则
+
+为避免部分客户端传入模型模板不支持的档位或漏传参数导致关闭思考，反代会自动规范化并强制开启思考：
+
+| 客户端传入 | `Infernix` 实际生效 | `llama.cpp` 实际生效 |
+| :--- | :--- | :--- |
+| 未传 / `off` / `none` / `disabled` / `minimal` | `low` | `low` |
+| `low` | `low` | `low` |
+| `medium` / `default` / `auto` | `medium` | `high` |
+| `high` | `high` | `high` |
+| `xhigh` / `max` / `maximum` / `ultra` | `xhigh` | `xhigh` |
+
+---
+
+## 常见问题与注意事项
+
+1. **为什么代码里锁定了仅允许 `G4`？**
+   `Infernix` 的 `NVFP4-Dense8` 算子针对 Blackwell (`sm_120a`) 编译，且 96 GB 显存可让全部 256 个 MoE 专家、1M 上下文与 8 路并发共享 KV 池完整常驻显存，避免掉到系统内存导致速度暴跌。
+2. **首次全新实例冷启动需要多久？**
+   空白 G4 实例首次启动需自动安装 CUDA 13.4+ Toolkit、编译 `infernix-serve` 并拉取约 41 GB 模型权重与词表，全程无人值守约 **8–10 分钟**；同一实例内重启仅需约 30 秒。
+3. **跨国链路延迟优化**：
+   如使用 Cloudflare Tunnel，建议在本地代理工具中为你的隧道域名选择低延迟亚太节点，以加快大上下文 JSON 上传速度。
+4. **合规与计费提醒**：
+   Google Colab 单实例最长运行 **24 小时**会被系统回收，且不建议违反 Colab ToS 用于对外商业托管；个人学习研究结束后请务必运行 `node launcher.mjs stop` 释放实例以免持续消耗 CU。
+
+---
+
+## 本地测试
+
+```powershell
+node --check launcher.mjs
+node --check lib/colab-client.mjs
+npm test
+```
+
+## License
+
+[MIT](./LICENSE)

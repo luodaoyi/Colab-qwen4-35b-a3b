@@ -1,0 +1,14 @@
+{
+  "name": "qwen4-35b-a3b-colab-launcher",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "description": "Universal dual-engine (llama.cpp / vLLM) multimodal Colab launcher & local CLI",
+  "scripts": {
+    "start": "node launcher.mjs start",
+    "chat": "node launcher.mjs chat",
+    "status": "node launcher.mjs status",
+    "stop": "node launcher.mjs stop",
+    "test": "node --test test/*.test.mjs"
+  }
+}
