@@ -78,6 +78,11 @@ test('colab_llm_launcher.ipynb is valid nbformat 4 and synced with remote/bootst
   assert.match(cell1, /MODEL_REPO/);
   assert.match(cell1, /CTX_SIZE/);
   assert.match(cell1, /CLOUDFLARED_TOKEN/);
+  assert.match(cell1, /INFERNIX_LOOP_ENABLED/);
+  assert.match(cell1, /INFERNIX_LOOP_PASSES/);
+  assert.match(cell1, /INFERNIX_KV_CAPACITY/);
+  assert.match(cell2, /"infernix_loop_enabled"/);
+  assert.match(cell2, /"infernix_kv_capacity"/);
   assert.ok(cell2.includes('base64.b64decode'));
 
   const m = cell2.match(/BOOT_B64\s*=\s*"([^"]+)"/);
