@@ -33,6 +33,12 @@
   .hero p { margin:0 0 16px; color:var(--mut); max-width:860px; font-size:15px; }
   .badges { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:18px; }
   .badge { font-size:12px; padding:4px 10px; border-radius:999px; background:var(--badge-bg); color:var(--acc); border:1px solid var(--badge-bd); font-weight:600; }
+  .badge-purp { background:rgba(167,139,250,.14); color:var(--purp); border-color:rgba(167,139,250,.38); }
+  .loop-tbl { width:100%; border-collapse:collapse; font-size:13px; margin-bottom:14px; }
+  .loop-tbl th, .loop-tbl td { text-align:left; padding:10px 12px; border-bottom:1px solid var(--bd); }
+  .loop-tbl th { color:var(--mut); font-weight:600; font-size:12px; }
+  .loop-tbl tr:last-child td { border-bottom:none; }
+  .code-box { background:var(--card2); border:1px solid var(--bd); border-radius:10px; padding:12px 14px; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:12.5px; line-height:1.65; overflow-x:auto; color:var(--tx); margin:0; }
   .cta { display:flex; flex-wrap:wrap; gap:10px; }
   .sec-head { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; margin:28px 0 12px; }
   .sec-head h2 { margin:0; font-size:20px; letter-spacing:-0.2px; }
@@ -81,15 +87,17 @@
       <span class="badge">RTX PRO 6000 Blackwell 96GB</span>
       <span class="badge">Infernix NVFP4-Dense8</span>
       <span class="badge">DFlash2 + INT8 KV</span>
-      <span class="badge">4M 共享显存 KV 池</span>
+      <span class="badge badge-purp">Loop v2.2 隐空间循环外挂 (T=2 / T=3)</span>
+      <span class="badge">最高 6M 共享显存 KV 池</span>
       <span class="badge">8 路并发</span>
       <span class="badge">128K 单次最大输出</span>
     </div>
     <h1>Colab G4 96GB 上的满血 1M 上下文多模态推理与实时监控台</h1>
-    <p>基于 Google Colab G4 单卡部署 <code>Qwen4-35B-A3B-Heretic-NVFP4-Dense8-Infernix</code>，原生 1,048,576 上下文 + 4,194,816 共享显存 KV 池 + 8 路并发 + SSE 实时监控面板。下方可直接在浏览器中体验由本模型通过 DeepSeek Harness 实测生成的 Three.js 3D 交互作品。</p>
+    <p>基于 Google Colab G4 单卡部署 <code>Qwen4-35B-A3B-Heretic-NVFP4-Dense8-Infernix</code>，原生 1,048,576 上下文 + 最高 6M 共享显存 KV 池 + 8 路并发 + <strong>Looped-Qwen4 v2.2 隐空间循环外挂</strong> + SSE 实时监控台（含 Loop 状态条与右下角浮动 Tips 历史窗口）。下方可直接在浏览器中体验本模型通过 DeepSeek Harness 实测生成的 Three.js 3D 交互作品。</p>
     <div class="cta">
       <a class="btn btn-pri" href="#demos">体验 Three.js 3D 实测作品</a>
       <a class="btn" href="#benchmarks">查看 G4 实测性能</a>
+      <a class="btn" href="#loop">查看 Loop v2.2 实测对比</a>
       <a class="btn" href="#dashboard">查看实时监控台截图</a>
     </div>
   </section>
@@ -131,9 +139,35 @@
     </div>
   </section>
 
+  <div id="loop" class="sec-head">
+    <h2>Loop 隐空间循环深度外挂（Looped-Qwen4-35B-A3B v2.2）</h2>
+    <span>仅占 49 MiB 显存 · 原生兼容 Heretic 去审查底座与 DFlash2 · 启动时交互式选择档位</span>
+  </div>
+  <section class="card">
+    <p style="margin:0 0 12px;color:var(--mut);font-size:13.5px;">通过 Infernix 原生 <code>--loop-adapter</code> 加载 <code>sliderforthewin/Looped-Qwen4-35B-A3B</code>（<code>ckpt_best.safetensors</code>），让核心中间层（Layers 12–27）在每个 token 生成时循环执行 <strong>T=2</strong> 或 <strong>T=3</strong> 遍，在隐空间放大复杂编码与多步 Agent 推理深度。Web 监控台顶部已内置 <strong>Loop 状态条</strong>，右下角新增可折叠 <strong>浮动 Tips 窗口</strong>（实时推理状态 + 最近 30 条推理历史，零布局抖动）。</p>
+    <div style="overflow-x:auto;">
+      <table class="loop-tbl">
+        <thead>
+          <tr><th>档位</th><th>层访问数 / tok</th><th>推荐 KV 容量</th><th>G4 实测显存 (95.6 GiB)</th><th>实测 Decode 速度</th><th>适用场景</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>关闭 (T=1)</strong></td><td>40 层</td><td><code>6,291,456</code> (6M)</td><td>90.7 GiB（余 4.9 GiB）</td><td style="color:var(--ok);font-weight:700;">244 ~ 560+ tok/s</td><td>极限速度、103K Prefill 26.2k tok/s</td></tr>
+          <tr><td><strong>Loop T=2（推荐）</strong></td><td>56 层</td><td><code>4,194,304</code> (4M)</td><td>86.8 GiB（余 8.8 GiB）</td><td style="color:var(--ok);font-weight:700;">~540 tok/s (DF2 67.9%)</td><td>主力编码与 Agent，兼顾深度与极速</td></tr>
+          <tr><td><strong>Loop T=3（最深）</strong></td><td>72 层</td><td><code>3,407,872</code> (3.25M)</td><td>89.9 GiB（余 5.7 GiB）</td><td style="color:var(--acc);font-weight:700;">~207 tok/s (DF2 71.5%)</td><td>复杂算法、架构重构与高难度长程任务</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <pre class="code-box"># 交互式启动（自动询问选择 关闭 / T=2 / T=3 并自动匹配安全 KV 容量）
+node launcher.mjs start
+
+# 命令行一键直开 Loop T=2 或 T=3 最深循环
+node launcher.mjs start --loop on --loop-passes 2 --kv-capacity 4194304
+node launcher.mjs start --loop on --loop-passes 3 --kv-capacity 3407872</pre>
+  </section>
+
   <div id="dashboard" class="sec-head">
     <h2>内置 SSE 实时推理监控台</h2>
-    <span>使用同一个 API Token 登录，支持亮色 / 暗色 / 跟随系统主题、延迟分位与 8 路 Batch 分布</span>
+    <span>支持 Loop 外挂状态条、右下角可折叠浮动 Tips 推理历史窗口、三态主题与 8 路 Batch 分布</span>
   </div>
   <section class="card">
     <div class="tabs">
