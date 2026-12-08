@@ -112,6 +112,7 @@ node launcher.mjs start --repo owner/gated-model-repo --hf-token hf_xxx
 | **OpenAI Responses** | `POST https://llm.example.com/v1/responses` | Codex CLI、新版 OpenAI Agents SDK |
 | **Anthropic Messages** | `POST https://llm.example.com/v1/messages` | **Claude Code** 等 Anthropic 协议客户端 |
 | **OpenAI Completions** | `POST https://llm.example.com/v1/completions` | 传统代码补全 / FIM 插件 |
+| **实时监控后台面板** | `GET https://llm.example.com/` | 浏览器直接访问，使用同一个 `api_key` 登录查看 GPU、实时速度、上下文与日志 |
 | **模型列表与健康检查** | `GET /v1/models`、`GET /health` | 通用客户端自动发现 |
 
 ### Claude Code 接入示例

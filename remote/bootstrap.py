@@ -797,12 +797,16 @@ def load_config() -> dict[str, Any]:
 PROXY_SOURCE = r'''#!/usr/bin/env python3
 """Lightweight streaming proxy with auth, /metrics block, and reasoning effort normalization."""
 
+import hashlib
 import hmac
 import http.client
 import json
 import os
+import re
+import subprocess
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 LISTEN_PORT = int(sys.argv[1])
 BACKEND_PORT = int(sys.argv[2])
@@ -810,6 +814,13 @@ API_KEY = os.environ.get("COLAB_PROXY_API_KEY", "")
 BACKEND_ENGINE = os.environ.get("COLAB_PROXY_ENGINE", "llama.cpp")
 MODEL_ALIAS = os.environ.get("COLAB_PROXY_MODEL_ALIAS", "").strip()
 BACKEND_MODEL = os.environ.get("COLAB_PROXY_BACKEND_MODEL", "").strip()
+SERVER_LOG_PATH = Path("/tmp/llm_server.log")
+SESSION_COOKIE_NAME = "colab_panel_auth"
+SESSION_TOKEN = (
+    hmac.new(API_KEY.encode("utf-8"), b"colab-panel-session", hashlib.sha256).hexdigest()
+    if API_KEY
+    else ""
+)
 
 INFERNIX_EFFORT_MAP = {
     "": "low",
@@ -959,6 +970,364 @@ def rewrite_response_json(path_only, raw_bytes):
     return json.dumps(data, ensure_ascii=False).encode("utf-8")
 
 
+def read_gpu_info():
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,utilization.gpu,utilization.memory,memory.used,memory.total,power.draw,clocks.sm,temperature.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=3,
+        ).strip().splitlines()
+        if out:
+            parts = [x.strip() for x in out[0].split(",")]
+            if len(parts) >= 8:
+                return {
+                    "name": parts[0],
+                    "util_gpu": float(parts[1]),
+                    "util_mem": float(parts[2]),
+                    "mem_used_mib": float(parts[3]),
+                    "mem_total_mib": float(parts[4]),
+                    "power_w": float(parts[5]),
+                    "clock_mhz": float(parts[6]),
+                    "temp_c": float(parts[7]),
+                }
+    except Exception:
+        pass
+    return None
+
+
+def read_ram_info():
+    try:
+        info = {}
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            k, _, rest = line.partition(":")
+            val = rest.strip().split(" ")[0]
+            if val.isdigit():
+                info[k] = int(val) * 1024
+        total = info.get("MemTotal", 0)
+        avail = info.get("MemAvailable", 0)
+        used = max(0, total - avail)
+        gb = 1024 ** 3
+        return {
+            "total_gib": round(total / gb, 1),
+            "used_gib": round(used / gb, 1),
+            "avail_gib": round(avail / gb, 1),
+        }
+    except Exception:
+        return None
+
+
+def collect_snapshot():
+    lines = []
+    if SERVER_LOG_PATH.exists():
+        try:
+            raw_lines = SERVER_LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = raw_lines[-800:]
+        except Exception:
+            lines = []
+
+    engine_meta = {
+        "engine": BACKEND_ENGINE,
+        "model_alias": MODEL_ALIAS or BACKEND_MODEL,
+        "backend_model": BACKEND_MODEL,
+        "ctx_capacity": "",
+        "vram_detail": "",
+        "prefix_cache": "",
+    }
+    started = {}
+    recent_requests = []
+    throughput_series = []
+
+    for line in lines:
+        if "INFO  engine | VRAM:" in line:
+            engine_meta["vram_detail"] = line.split("VRAM:", 1)[1].strip()
+        elif "INFO  capacity |" in line:
+            engine_meta["ctx_capacity"] = line.split("capacity |", 1)[1].strip()
+        elif "INFO  prefix cache |" in line:
+            engine_meta["prefix_cache"] = line.split("prefix cache |", 1)[1].strip()
+
+        m_start = re.match(r"^\d{4}-\d{2}-\d{2}\s+(\d{2}:\d{2}:\d{2})\.\d+\s+INFO\s+req#(\d+)\s+started\s+\|\s+(.*)$", line)
+        if m_start:
+            started[m_start.group(2)] = {"id": int(m_start.group(2)), "time": m_start.group(1), "info": m_start.group(3)}
+            continue
+
+        m_done = re.match(r"^\d{4}-\d{2}-\d{2}\s+(\d{2}:\d{2}:\d{2})\.\d+\s+INFO\s+req#(\d+)\s+done\s+\|\s+(.*)$", line)
+        if m_done:
+            rid = m_done.group(2)
+            started.pop(rid, None)
+            rest = m_done.group(3)
+            parts = [p.strip() for p in rest.split("|")]
+            item = {
+                "id": int(rid),
+                "time": m_done.group(1),
+                "protocol": parts[0] if len(parts) > 0 else "",
+                "finish": parts[1] if len(parts) > 1 else "",
+                "raw": rest,
+            }
+            for p in parts[2:]:
+                if p.startswith("prompt "):
+                    item["prompt"] = p[7:]
+                elif p.startswith("output "):
+                    item["output"] = p[7:]
+                elif p.startswith("cache "):
+                    item["cache"] = p[6:]
+                elif p.startswith("TTFT "):
+                    item["ttft"] = p[5:]
+                elif p.startswith("total "):
+                    item["total"] = p[6:]
+                elif p.startswith("prefill "):
+                    item["prefill"] = p[8:]
+                elif p.startswith("decode "):
+                    item["decode"] = p[7:]
+                elif p.startswith("dflash2 accepted "):
+                    item["dflash2"] = p[17:]
+                elif p.startswith("thinking "):
+                    item["thinking"] = p[9:]
+            recent_requests.append(item)
+            continue
+
+        m_tp = re.match(r"^\d{4}-\d{2}-\d{2}\s+(\d{2}:\d{2}:\d{2})\.\d+\s+INFO\s+throughput\s+\|\s+(.*)$", line)
+        if m_tp:
+            rest = m_tp.group(2)
+            m_dec = re.search(r"decode\s+([\d.]+)\s+tok/s", rest)
+            m_pre = re.search(r"prefill\s+([\d.]+)\s+tok/s", rest)
+            m_run = re.search(r"running\s+(\d+)", rest)
+            throughput_series.append({
+                "time": m_tp.group(1),
+                "decode_tps": float(m_dec.group(1)) if m_dec else 0.0,
+                "prefill_tps": float(m_pre.group(1)) if m_pre else 0.0,
+                "running": int(m_run.group(1)) if m_run else 0,
+            })
+
+    return {
+        "ok": True,
+        "gpu": read_gpu_info(),
+        "ram": read_ram_info(),
+        "engine": engine_meta,
+        "active_requests": list(started.values()),
+        "recent_requests": list(reversed(recent_requests[-30:])),
+        "throughput_series": throughput_series[-30:],
+        "logs": lines[-60:],
+    }
+
+
+PANEL_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Qwen4 G4 实时推理监控台</title>
+<style>
+  :root { --bg:#0b0f17; --card:#131a26; --bd:#232f44; --tx:#e6edf7; --mut:#8b9bb4; --acc:#38bdf8; --ok:#34d399; --warn:#fbbf24; --err:#f87171; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--tx); }
+  .wrap { max-width:1280px; margin:0 auto; padding:20px; }
+  .top { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:18px; }
+  .title { font-size:20px; font-weight:700; display:flex; align-items:center; gap:10px; }
+  .badge { font-size:12px; padding:3px 9px; border-radius:999px; background:#102a43; color:var(--acc); border:1px solid #1e4976; }
+  .btn { background:#1e293b; color:var(--tx); border:1px solid var(--bd); padding:7px 14px; border-radius:8px; cursor:pointer; font-size:13px; }
+  .btn:hover { border-color:var(--acc); }
+  .btn-pri { background:#0284c7; border-color:#0284c7; color:#fff; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(250px,1fr)); gap:14px; margin-bottom:16px; }
+  .card { background:var(--card); border:1px solid var(--bd); border-radius:12px; padding:16px; }
+  .lbl { color:var(--mut); font-size:12px; margin-bottom:6px; }
+  .val { font-size:24px; font-weight:700; letter-spacing:-0.3px; }
+  .sub { color:var(--mut); font-size:12px; margin-top:6px; line-height:1.5; }
+  .bar { height:6px; background:#1e293b; border-radius:4px; overflow:hidden; margin-top:8px; }
+  .bar > div { height:100%; background:linear-gradient(90deg,var(--acc),var(--ok)); transition:width .3s; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--bd); white-space:nowrap; }
+  th { color:var(--mut); font-weight:600; }
+  .scroll { overflow-x:auto; }
+  pre { margin:0; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:11.5px; line-height:1.5; max-height:260px; overflow:auto; color:#cbd5e1; white-space:pre-wrap; word-break:break-all; }
+  .login-box { max-width:400px; margin:12vh auto; background:var(--card); border:1px solid var(--bd); border-radius:14px; padding:26px; }
+  input[type=password] { width:100%; padding:10px 12px; border-radius:8px; border:1px solid var(--bd); background:#0b0f17; color:var(--tx); font-size:14px; margin:12px 0; }
+  .hide { display:none !important; }
+  .ok { color:var(--ok); } .warn { color:var(--warn); } .err { color:var(--err); }
+</style>
+</head>
+<body>
+<div id="loginView" class="login-box hide">
+  <div style="font-size:18px;font-weight:700;margin-bottom:6px;">Qwen4 G4 实时监控台</div>
+  <div class="lbl">请输入 Endpoint API Token 登录查看 GPU、速度与会话详情</div>
+  <input id="tokInput" type="password" placeholder="sk-colab-..." onkeydown="if(event.key==='Enter')doLogin()">
+  <button class="btn btn-pri" style="width:100%;padding:10px;" onclick="doLogin()">登录面板</button>
+  <div id="loginErr" class="sub err"></div>
+</div>
+
+<div id="appView" class="wrap hide">
+  <div class="top">
+    <div class="title">
+      <span>Qwen4 G4 实时监控台</span>
+      <span id="mAlias" class="badge">Qwen4-35B-A3B</span>
+      <span id="mEngine" class="badge">infernix</span>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;">
+      <span id="syncStat" class="lbl" style="margin:0;">自动刷新 2s</span>
+      <button id="pauseBtn" class="btn" onclick="togglePause()">暂停</button>
+      <button class="btn" onclick="doLogout()">退出</button>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <div class="lbl">GPU 显存与利用率</div>
+      <div id="gpuMem" class="val">--</div>
+      <div class="bar"><div id="gpuBar" style="width:0%"></div></div>
+      <div id="gpuSub" class="sub">--</div>
+    </div>
+    <div class="card">
+      <div class="lbl">最新推理 Decode 速度</div>
+      <div id="lastSpeed" class="val ok">--</div>
+      <div id="lastSub" class="sub">--</div>
+    </div>
+    <div class="card">
+      <div class="lbl">上下文容量 &amp; Prefix Cache</div>
+      <div id="ctxInfo" class="val">--</div>
+      <div id="ctxSub" class="sub">--</div>
+    </div>
+    <div class="card">
+      <div class="lbl">主机 RAM &amp; 进行中请求</div>
+      <div id="ramInfo" class="val">--</div>
+      <div id="activeSub" class="sub">--</div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:16px;">
+    <div class="lbl" style="display:flex;justify-content:space-between;">
+      <span>实时 Decode 吞吐趋势（5s 采样窗口 tok/s）</span>
+      <span id="tpPeak" class="ok">--</span>
+    </div>
+    <svg id="tpChart" viewBox="0 0 900 130" style="width:100%;height:130px;display:block;"></svg>
+  </div>
+
+  <div class="card" style="margin-bottom:16px;">
+    <div class="lbl">最近请求明细（TTFT / 上下文 / Cache / Decode / DFlash2）</div>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>#</th><th>时间</th><th>协议</th><th>Prompt</th><th>Cache</th><th>Output</th><th>TTFT</th><th>Total</th><th>Decode</th><th>DFlash2</th><th>Thinking</th></tr></thead>
+        <tbody id="reqBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="lbl">引擎实时日志（最新 60 行）</div>
+    <pre id="logBox"></pre>
+  </div>
+</div>
+
+<script>
+let paused = false, timer = null;
+const $ = (id) => document.getElementById(id);
+
+async function doLogin() {
+  $("loginErr").textContent = "";
+  const r = await fetch("/api/panel/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token: $("tokInput").value.trim() })
+  });
+  if (!r.ok) { $("loginErr").textContent = "Token 不正确"; return; }
+  $("tokInput").value = "";
+  initApp();
+}
+
+async function doLogout() {
+  await fetch("/api/panel/logout", { method: "POST" });
+  clearInterval(timer);
+  $("appView").classList.add("hide");
+  $("loginView").classList.remove("hide");
+}
+
+function togglePause() {
+  paused = !paused;
+  $("pauseBtn").textContent = paused ? "恢复" : "暂停";
+  $("syncStat").textContent = paused ? "已暂停" : "自动刷新 2s";
+}
+
+function renderChart(series) {
+  const svg = $("tpChart");
+  if (!series || series.length === 0) { svg.innerHTML = ""; $("tpPeak").textContent = "暂无采样"; return; }
+  const maxV = Math.max(100, ...series.map(s => s.decode_tps));
+  $("tpPeak").textContent = "窗口峰值 " + maxV.toFixed(1) + " tok/s";
+  const w = 900, h = 130, pad = 10;
+  const pts = series.map((s, i) => {
+    const x = pad + (i / Math.max(1, series.length - 1)) * (w - pad * 2);
+    const y = h - pad - (s.decode_tps / maxV) * (h - pad * 2);
+    return x.toFixed(1) + "," + y.toFixed(1);
+  }).join(" ");
+  svg.innerHTML = '<polyline fill="none" stroke="#38bdf8" stroke-width="2.5" points="' + pts + '"/>';
+}
+
+async function refresh() {
+  if (paused) return;
+  const r = await fetch("/api/panel/snapshot", { cache: "no-store" });
+  if (r.status === 401) {
+    clearInterval(timer);
+    $("appView").classList.add("hide");
+    $("loginView").classList.remove("hide");
+    return;
+  }
+  const d = await r.json();
+  $("mAlias").textContent = d.engine?.model_alias || "Qwen4-35B-A3B";
+  $("mEngine").textContent = d.engine?.engine || "infernix";
+
+  if (d.gpu) {
+    const pct = ((d.gpu.mem_used_mib / d.gpu.mem_total_mib) * 100).toFixed(1);
+    $("gpuMem").textContent = (d.gpu.mem_used_mib / 1024).toFixed(1) + " / " + (d.gpu.mem_total_mib / 1024).toFixed(1) + " GiB";
+    $("gpuBar").style.width = pct + "%";
+    $("gpuSub").textContent = d.gpu.name + " · GPU " + d.gpu.util_gpu + "% · " + d.gpu.power_w + "W · " + d.gpu.clock_mhz + "MHz · " + d.gpu.temp_c + "°C";
+  }
+
+  const reqs = d.recent_requests || [];
+  if (reqs.length > 0) {
+    const latest = reqs[0];
+    $("lastSpeed").textContent = latest.decode || "--";
+    $("lastSub").textContent = "TTFT " + (latest.ttft || "-") + " · DFlash2 " + (latest.dflash2 || "-") + " · Cache " + (latest.cache || "-");
+  }
+
+  $("ctxInfo").textContent = d.engine?.ctx_capacity ? d.engine.ctx_capacity.split(" ")[0] + " tok" : "1,049,088 tok";
+  $("ctxSub").textContent = (d.engine?.vram_detail || "") + (d.engine?.prefix_cache ? " · Prefix: " + d.engine.prefix_cache : "");
+
+  if (d.ram) {
+    $("ramInfo").textContent = d.ram.used_gib + " / " + d.ram.total_gib + " GiB";
+  }
+  const act = d.active_requests || [];
+  $("activeSub").textContent = act.length ? ("进行中 " + act.length + " 路: " + act.map(a => "#" + a.id).join(", ")) : "当前无进行中请求";
+
+  renderChart(d.throughput_series || []);
+  $("reqBody").innerHTML = reqs.map(x => (
+    "<tr><td>#" + x.id + "</td><td>" + x.time + "</td><td>" + x.protocol + "</td><td>" + (x.prompt || "-") + "</td><td>" + (x.cache || "-") + "</td><td>" + (x.output || "-") + "</td><td>" + (x.ttft || "-") + "</td><td>" + (x.total || "-") + "</td><td class='ok'>" + (x.decode || "-") + "</td><td>" + (x.dflash2 || "-") + "</td><td>" + (x.thinking || "-") + "</td></tr>"
+  )).join("");
+
+  const box = $("logBox");
+  box.textContent = (d.logs || []).join("\\n");
+  box.scrollTop = box.scrollHeight;
+}
+
+async function initApp() {
+  $("loginView").classList.add("hide");
+  $("appView").classList.remove("hide");
+  await refresh();
+  clearInterval(timer);
+  timer = setInterval(refresh, 2000);
+}
+
+(async () => {
+  const r = await fetch("/api/panel/snapshot", { cache: "no-store" });
+  if (r.status === 401) { $("loginView").classList.remove("hide"); }
+  else { initApp(); }
+})();
+</script>
+</body>
+</html>
+"""
+
+
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -970,14 +1339,35 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         return
 
-    def _send_json(self, code, obj):
+    def _send_json(self, code, obj, extra_headers=None):
         payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
+        if extra_headers:
+            for hk, hv in extra_headers:
+                self.send_header(hk, hv)
         self.end_headers()
         self.wfile.write(payload)
         self.wfile.flush()
+
+    def _send_html(self, code, html_str):
+        payload = html_str.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+        self.wfile.flush()
+
+    def _cookie_token(self):
+        raw = self.headers.get("Cookie") or ""
+        for part in raw.split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == SESSION_COOKIE_NAME:
+                return v.strip()
+        return ""
 
     def _is_authorized(self):
         if not API_KEY:
@@ -990,6 +1380,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
         x_key = (self.headers.get("x-api-key") or "").strip()
         if x_key and hmac.compare_digest(x_key, API_KEY):
             return True
+        c_tok = self._cookie_token()
+        if c_tok and SESSION_TOKEN and hmac.compare_digest(c_tok, SESSION_TOKEN):
+            return True
         return False
 
     def _forward(self):
@@ -1000,6 +1393,36 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
         if path_only == "/metrics":
             self._send_json(403, {"error": {"code": 403, "message": "metrics disabled"}})
+            return
+
+        if self.command == "GET" and path_only in ("/", "/panel"):
+            self._send_html(200, PANEL_HTML)
+            return
+
+        if self.command == "POST" and path_only == "/api/panel/login":
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                tok = str((json.loads(raw.decode("utf-8")) or {}).get("token", "")).strip()
+            except Exception:
+                tok = ""
+            if API_KEY and not (tok and hmac.compare_digest(tok, API_KEY)):
+                self._send_json(401, {"ok": False, "error": "API Token 无效"})
+                return
+            cookie_val = f"{SESSION_COOKIE_NAME}={SESSION_TOKEN}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400"
+            self._send_json(200, {"ok": True}, [("Set-Cookie", cookie_val)])
+            return
+
+        if self.command == "POST" and path_only == "/api/panel/logout":
+            cookie_val = f"{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
+            self._send_json(200, {"ok": True}, [("Set-Cookie", cookie_val)])
+            return
+
+        if self.command == "GET" and path_only == "/api/panel/snapshot":
+            if not self._is_authorized():
+                self._send_json(401, {"ok": False, "error": "Unauthorized"})
+                return
+            self._send_json(200, collect_snapshot())
             return
 
         if (path_only.startswith("/v1/") or path_only == "/props") and not self._is_authorized():
