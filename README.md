@@ -1,6 +1,9 @@
 # Qwen4-35B-A3B Colab G4 极速多模态启动器
 
-面向 **Google Colab G4 (`RTX PRO 6000 Blackwell 96GB`)** 的通用大模型一键部署与本机 CLI 工具。默认开箱即用 **`Infernix`（`NVFP4-Dense8` + `DFlash2` 投机解码 + `INT8 KV Cache` + 1M 原生上下文 + 8 路并发 + 无损视觉识图）**，同时支持自动识别 Hugging Face 任意魔改版仓库的 **`llama.cpp` (GGUF)** 与 **`vLLM` (Safetensors)**，并通过内置安全反代暴露统一的 OpenAI / Anthropic 兼容公网端点。
+面向 **Google Colab G4 (`RTX PRO 6000 Blackwell 96GB`)** 的通用大模型一键部署与本机 CLI 工具。默认开箱即用 **`Infernix`（`NVFP4-Dense8` + `DFlash2` 投机解码 + `INT8 KV Cache` + 1M 原生上下文 + 4M 共享显存 KV 池 + 8 路并发 + 无损视觉识图）**，同时支持自动识别 Hugging Face 任意魔改版仓库的 **`llama.cpp` (GGUF)** 与 **`vLLM` (Safetensors)**，并通过内置安全反代暴露统一的 OpenAI / Anthropic 兼容公网端点与 SSE 实时监控后台。
+
+> 🌐 **在线展示页（GitHub Pages）**：https://luodaoyi.github.io/qwen4-35b-a3b/  
+> 内含本模型通过 DeepSeek Harness 实测生成的 **Three.js 3D 交互作品**（[鹈鹕骑自行车](./docs/demos/pelican-bicycle.html)、[骑行少女](./docs/demos/girl-bicycle.html)）及监控台实拍图。
 
 ---
 
@@ -144,15 +147,25 @@ $env:ANTHROPIC_API_KEY  = "sk-colab-your-fixed-key"
 - **GPU**：`NVIDIA RTX PRO 6000 Blackwell Server Edition`（`97,887 MiB`）
 - **环境与引擎**：CUDA `13.5.79` · `Infernix`（`NVFP4-Dense8` + `DFlash2` + `INT8 KV` + 8 路并发）
 - **模型**：`yanauto/Qwen4-35B-A3B-Heretic-NVFP4-Dense8-Infernix`
-- **显存与容量**：总显存占用 **~36.1–36.9 GiB / 96 GiB**（全 256 个专家常驻显存 `20.89 GiB` + 1M `INT8` KV Cache 池 `10.94 GiB`），可用上下文 `1,049,088` tokens，系统 RAM Prefix Cache `143.2 GiB`。
+- **显存与容量**：开启 `--kv-capacity 4194304` 后，总显存占用 **~68.8 / 95.6 GiB**（全 256 个专家常驻显存 `20.89 GiB` + 4M 共享 `INT8` KV Cache 池 `43.76 GiB`），可用共享 KV 池 **`4,194,816` tokens**（`65,544` 页），单请求原生上下文 **`1,048,576` tokens**，`/v1/models` 默认广播最大输出 **`131,072` tokens（128K）**，系统 RAM Prefix Cache `143.2 GiB`。
 
-### 2. 单路端到端速度实测（含公网隧道往返）
-| 测试场景 | 请求长度 | TTFT | 总耗时 | 端到端生成速度 |
-| :--- | :--- | :--- | :--- | :--- |
-| **JSON 结构化输出** | 1,024 tokens | 713 ms | 2.44 s | **591.5 tok/s** |
-| **Python 代码生成** | 1,024 tokens | 302 ms | 1.96 s | **618.2 tok/s** |
-| **中文深度思考（`medium`）** | 1,024 tokens | 301 ms | 1.63 s | **769.3 tok/s** |
-| **多模态识图（128×128 PNG）** | 96 prompt + 77 out | — | **0.99 s** | — |
+### 2. 单路与监控台实测速度（含公网隧道往返）
+| 测试场景 | 指标 | 实测结果 |
+| :--- | :--- | :--- |
+| **实时推理综合均值（4M KV 池）** | Decode 均值 / 峰值 | **472.9 tok/s** / 峰值 **862.2 tok/s** |
+| **引擎内核有效吞吐** | Prefill / 首字 TTFT P50 | **21.8k tok/s** / TTFT P50 **57.5 ms** |
+| **JSON 结构化输出（1,024 tok）** | 端到端速度 / TTFT | **591.5 tok/s**（713 ms · 2.44s） |
+| **Python 代码生成（1,024 tok）** | 端到端速度 / TTFT | **618.2 tok/s**（302 ms · 1.96s） |
+| **中文深度思考（`medium`，1,024 tok）** | 端到端速度 / TTFT | **769.3 tok/s**（301 ms · 1.63s） |
+| **多模态识图（128×128 PNG）** | 总耗时 | **0.99 s**（96 prompt + 77 out） |
+
+### 3. 内置 SSE 实时推理监控台截图
+
+访问公网根路径 `GET /` 并使用 `api_key` 登录，即可查看 GPU 负载、4×2 核心 KPI 矩阵、P50/P95/P99 分位延迟、B1–B8 并发 Batch 分布与实时日志（支持亮色 / 暗色 / 跟随系统三态主题）：
+
+![监控台暗色总览](./docs/assets/dashboard-dark-overview.png)
+![监控台暗色深度分析](./docs/assets/dashboard-dark-analytics.png)
+![监控台亮色总览](./docs/assets/dashboard-light-overview.png)
 
 ### 3. 长上下文 Agent 实战与 8 路并发
 - **Agent 长上下文（48K → 166K tokens，挂载 130 个 Tools）**：

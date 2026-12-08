@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Qwen4-35B-A3B · Colab G4 96GB + Infernix 实测展示台</title>
+<style>
+  :root, :root[data-theme="dark"] {
+    --bg:#090d14; --card:#111824; --card2:#161f2e; --bd:#223047;
+    --tx:#e6edf7; --mut:#8b9bb4; --acc:#38bdf8; --ok:#34d399; --purp:#a78bfa;
+    --badge-bg:#102a43; --badge-bd:#1e4976;
+    --shadow:0 8px 28px rgba(0,0,0,.35);
+  }
+  :root[data-theme="light"] {
+    --bg:#f4f7fb; --card:#ffffff; --card2:#f8fafc; --bd:#dbe3ef;
+    --tx:#0f172a; --mut:#64748b; --acc:#0284c7; --ok:#059669; --purp:#7c3aed;
+    --badge-bg:#e0f2fe; --badge-bd:#bae6fd;
+    --shadow:0 4px 18px rgba(15,23,42,.07);
+  }
+  * { box-sizing:border-box; }
+  html { scroll-behavior:smooth; }
+  body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; font-variant-numeric:tabular-nums; background:var(--bg); color:var(--tx); line-height:1.6; transition:background .2s,color .2s; }
+  .wrap { max-width:1240px; margin:0 auto; padding:24px 20px 56px; }
+  .nav { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:26px; }
+  .brand { font-size:17px; font-weight:700; display:flex; align-items:center; gap:10px; }
+  .dot { width:10px; height:10px; border-radius:50%; background:var(--ok); box-shadow:0 0 10px var(--ok); }
+  .nav-actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  select, .btn { background:var(--card2); color:var(--tx); border:1px solid var(--bd); padding:7px 12px; border-radius:9px; font-size:13px; text-decoration:none; cursor:pointer; display:inline-flex; align-items:center; gap:6px; transition:border-color .15s,transform .1s; }
+  .btn:hover, select:hover { border-color:var(--acc); }
+  .btn-pri { background:#0284c7; border-color:#0284c7; color:#fff; font-weight:600; }
+  .hero { background:var(--card); border:1px solid var(--bd); border-radius:16px; padding:28px; box-shadow:var(--shadow); margin-bottom:22px; }
+  .hero h1 { margin:0 0 10px; font-size:clamp(24px,3.2vw,34px); letter-spacing:-0.4px; line-height:1.25; }
+  .hero p { margin:0 0 16px; color:var(--mut); max-width:860px; font-size:15px; }
+  .badges { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:18px; }
+  .badge { font-size:12px; padding:4px 10px; border-radius:999px; background:var(--badge-bg); color:var(--acc); border:1px solid var(--badge-bd); font-weight:600; }
+  .cta { display:flex; flex-wrap:wrap; gap:10px; }
+  .sec-head { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; margin:28px 0 12px; }
+  .sec-head h2 { margin:0; font-size:20px; letter-spacing:-0.2px; }
+  .sec-head span { color:var(--mut); font-size:13px; }
+  .card { background:var(--card); border:1px solid var(--bd); border-radius:14px; padding:16px; box-shadow:var(--shadow); }
+  .tabs { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:12px; }
+  .tab-group { display:flex; gap:8px; flex-wrap:wrap; }
+  .tab { background:var(--card2); color:var(--mut); border:1px solid var(--bd); padding:7px 14px; border-radius:9px; font-size:13px; font-weight:600; cursor:pointer; }
+  .tab.on { background:var(--badge-bg); color:var(--acc); border-color:var(--acc); }
+  .frame-wrap { border:1px solid var(--bd); border-radius:12px; overflow:hidden; background:#000; }
+  iframe { width:100%; height:620px; border:0; display:block; }
+  @media (max-width:768px) { iframe { height:460px; } }
+  .kpi-wrap { background:var(--card); border:1px solid var(--bd); border-radius:14px; overflow:hidden; box-shadow:var(--shadow); }
+  .kpi-table { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:1px; background:var(--bd); }
+  @media (max-width:900px) { .kpi-table { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+  .kpi-cell { background:var(--card); padding:14px 18px; display:flex; flex-direction:column; gap:4px; }
+  .kpi-cell .k { color:var(--mut); font-size:12px; }
+  .kpi-cell .v { font-size:20px; font-weight:700; color:var(--tx); }
+  .kpi-cell .v.ok { color:var(--ok); }
+  .kpi-cell .v.acc { color:var(--acc); }
+  .kpi-cell .d { color:var(--mut); font-size:12px; }
+  .shot-box { border:1px solid var(--bd); border-radius:12px; overflow:hidden; background:var(--card2); }
+  .shot-box img { width:100%; height:auto; display:block; }
+  .shot-cap { padding:10px 14px; font-size:12.5px; color:var(--mut); border-top:1px solid var(--bd); }
+  footer { margin-top:34px; padding-top:18px; border-top:1px solid var(--bd); display:flex; justify-content:space-between; flex-wrap:wrap; gap:10px; color:var(--mut); font-size:12.5px; }
+  footer a { color:var(--acc); text-decoration:none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="nav">
+    <div class="brand"><span class="dot"></span><span>Qwen4-35B-A3B · Colab G4 Showcase</span></div>
+    <div class="nav-actions">
+      <select id="themeSel" onchange="setThemeMode(this.value)" title="主题模式">
+        <option value="system">跟随系统</option>
+        <option value="light">亮色主题</option>
+        <option value="dark">暗色主题</option>
+      </select>
+      <a class="btn" href="https://github.com/luodaoyi/qwen4-35b-a3b" target="_blank" rel="noopener">GitHub 仓库</a>
+      <a class="btn btn-pri" href="https://colab.research.google.com/github/luodaoyi/qwen4-35b-a3b/blob/main/colab_llm_launcher.ipynb" target="_blank" rel="noopener">Colab 一键运行</a>
+    </div>
+  </div>
+
+  <section class="hero">
+    <div class="badges">
+      <span class="badge">RTX PRO 6000 Blackwell 96GB</span>
+      <span class="badge">Infernix NVFP4-Dense8</span>
+      <span class="badge">DFlash2 + INT8 KV</span>
+      <span class="badge">4M 共享显存 KV 池</span>
+      <span class="badge">8 路并发</span>
+      <span class="badge">128K 单次最大输出</span>
+    </div>
+    <h1>Colab G4 96GB 上的满血 1M 上下文多模态推理与实时监控台</h1>
+    <p>基于 Google Colab G4 单卡部署 <code>Qwen4-35B-A3B-Heretic-NVFP4-Dense8-Infernix</code>，原生 1,048,576 上下文 + 4,194,816 共享显存 KV 池 + 8 路并发 + SSE 实时监控面板。下方可直接在浏览器中体验由本模型通过 DeepSeek Harness 实测生成的 Three.js 3D 交互作品。</p>
+    <div class="cta">
+      <a class="btn btn-pri" href="#demos">体验 Three.js 3D 实测作品</a>
+      <a class="btn" href="#benchmarks">查看 G4 实测性能</a>
+      <a class="btn" href="#dashboard">查看实时监控台截图</a>
+    </div>
+  </section>
+
+  <div id="demos" class="sec-head">
+    <h2>Qwen4-35B-A3B 实测作品（Three.js 实时交互）</h2>
+    <span>由 Colab G4 端点通过 DeepSeek Harness + 128K 输出上限生成，支持鼠标拖拽视角与参数调节</span>
+  </div>
+  <section class="card">
+    <div class="tabs">
+      <div class="tab-group">
+        <button id="demoBtn0" class="tab on" onclick="switchDemo(0)">🦩 鹈鹕骑自行车（798 行）</button>
+        <button id="demoBtn1" class="tab" onclick="switchDemo(1)">🚴‍♀️ 骑行少女（1,537 行）</button>
+      </div>
+      <div class="tab-group">
+        <button class="btn" onclick="reloadDemo()">重新加载</button>
+        <a id="demoExt" class="btn btn-pri" href="./demos/pelican-bicycle.html" target="_blank" rel="noopener">新窗口全屏打开</a>
+      </div>
+    </div>
+    <div class="frame-wrap">
+      <iframe id="demoFrame" src="./demos/pelican-bicycle.html" title="Three.js 3D Interactive Demo"></iframe>
+    </div>
+  </section>
+
+  <div id="benchmarks" class="sec-head">
+    <h2>Colab G4 96GB 端到端实测性能</h2>
+    <span>NVIDIA RTX PRO 6000 Blackwell Server Edition · CUDA 13.5.79 · Cloudflare Tunnel 公网链路</span>
+  </div>
+  <section class="kpi-wrap">
+    <div class="kpi-table">
+      <div class="kpi-cell"><div class="k">Decode 峰值 / 均值</div><div class="v ok">862.2 tok/s</div><div class="d">实时平均 472.9 tok/s（内核均 421.5）</div></div>
+      <div class="kpi-cell"><div class="k">Prefill 有效吞吐</div><div class="v acc">21.8k tok/s</div><div class="d">单次内核平均 69.3 ms</div></div>
+      <div class="kpi-cell"><div class="k">首字延迟 TTFT</div><div class="v acc">57.5 ms (P50)</div><div class="d">均值 137.4 ms · P95 242.5 ms</div></div>
+      <div class="kpi-cell"><div class="k">8 路并发聚合吞吐</div><div class="v ok">822.4 tok/s</div><div class="d">8/8 全成功 · 共 4,096 tok / 4.98s</div></div>
+      <div class="kpi-cell"><div class="k">共享显存 KV 池</div><div class="v">4,194,816 tok</div><div class="d">65,544 页 INT8 KV · 总显存 68.8 / 95.6 GiB</div></div>
+      <div class="kpi-cell"><div class="k">Prefix Cache 命中率</div><div class="v acc">88.5% – 99.6%</div><div class="d">143.2 GiB 系统 RAM Prefix 缓存池</div></div>
+      <div class="kpi-cell"><div class="k">DFlash2 投机接受率</div><div class="v">53.7% – 61.0%</div><div class="d">平均每步产出 2.42 tokens</div></div>
+      <div class="kpi-cell"><div class="k">上下文 / 最大输出</div><div class="v">1M / 128K</div><div class="d">单请求原生 1,048,576 · 输出 131,072</div></div>
+    </div>
+  </section>
+
+  <div id="dashboard" class="sec-head">
+    <h2>内置 SSE 实时推理监控台</h2>
+    <span>使用同一个 API Token 登录，支持亮色 / 暗色 / 跟随系统主题、延迟分位与 8 路 Batch 分布</span>
+  </div>
+  <section class="card">
+    <div class="tabs">
+      <div class="tab-group">
+        <button id="shotBtn0" class="tab on" onclick="switchShot(0)">暗色总览（99% GPU 满载）</button>
+        <button id="shotBtn1" class="tab" onclick="switchShot(1)">暗色深度分析与请求明细</button>
+        <button id="shotBtn2" class="tab" onclick="switchShot(2)">亮色主题总览</button>
+      </div>
+    </div>
+    <div class="shot-box">
+      <img id="shotImg" src="./assets/dashboard-dark-overview.png" alt="Dashboard Screenshot">
+      <div id="shotCap" class="shot-cap">暗色总览：RTX PRO 6000 GPU 99% 负载运行长思考任务（327.6 W），实时展示显存、KV 池、吞吐趋势与功耗曲线。</div>
+    </div>
+  </section>
+
+  <footer>
+    <span>MIT License · <a href="https://github.com/luodaoyi/qwen4-35b-a3b" target="_blank" rel="noopener">luodaoyi/qwen4-35b-a3b</a></span>
+    <span>Built for Google Colab G4 (96GB) + Infernix / llama.cpp / vLLM</span>
+  </footer>
+</div>
+
+<script>
+const DEMOS = [
+  "./demos/pelican-bicycle.html",
+  "./demos/girl-bicycle.html"
+];
+const SHOTS = [
+  {
+    src: "./assets/dashboard-dark-overview.png",
+    cap: "暗色总览：RTX PRO 6000 GPU 99% 负载运行长思考任务（327.6 W），实时展示显存、KV 池、吞吐趋势与功耗曲线。"
+  },
+  {
+    src: "./assets/dashboard-dark-analytics.png",
+    cap: "暗色深度分析：展示 TTFT/端到端 P50/P95/P99 分位延迟、B1–B8 并发 Batch 分布、内核统计及最近 50 条请求明细。"
+  },
+  {
+    src: "./assets/dashboard-light-overview.png",
+    cap: "亮色主题总览：支持跟随系统、亮色、暗色三态切换，所有图表随主题自动重绘。"
+  }
+];
+const themeMedia = window.matchMedia("(prefers-color-scheme: dark)");
+
+function applyTheme(mode) {
+  const resolved = mode === "system" ? (themeMedia.matches ? "dark" : "light") : mode;
+  document.documentElement.setAttribute("data-theme", resolved);
+  const sel = document.getElementById("themeSel");
+  if (sel) sel.value = mode;
+}
+function setThemeMode(mode) {
+  const val = (mode === "light" || mode === "dark") ? mode : "system";
+  try { localStorage.setItem("gh_showcase_theme", val); } catch (_) {}
+  applyTheme(val);
+}
+themeMedia.addEventListener("change", () => {
+  let saved = "system";
+  try { saved = localStorage.getItem("gh_showcase_theme") || "system"; } catch (_) {}
+  if (saved === "system") applyTheme("system");
+});
+(function initTheme() {
+  let saved = "system";
+  try { saved = localStorage.getItem("gh_showcase_theme") || "system"; } catch (_) {}
+  applyTheme(saved);
+})();
+
+function switchDemo(idx) {
+  const url = DEMOS[idx] || DEMOS[0];
+  document.getElementById("demoFrame").src = url;
+  document.getElementById("demoExt").href = url;
+  document.getElementById("demoBtn0").classList.toggle("on", idx === 0);
+  document.getElementById("demoBtn1").classList.toggle("on", idx === 1);
+}
+function reloadDemo() {
+  const f = document.getElementById("demoFrame");
+  f.src = f.src;
+}
+function switchShot(idx) {
+  const s = SHOTS[idx] || SHOTS[0];
+  document.getElementById("shotImg").src = s.src;
+  document.getElementById("shotCap").textContent = s.cap;
+  for (let i = 0; i < 3; i++) {
+    document.getElementById("shotBtn" + i).classList.toggle("on", i === idx);
+  }
+}
+</script>
+</body>
+</html>
