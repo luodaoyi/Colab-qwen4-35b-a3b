@@ -101,6 +101,10 @@ test('bootstrap.py configures infernix, CUDA 13.4+, parallel=1, auth, /metrics b
   assert.match(bootPy, /def read_host_info/);
   assert.match(bootPy, /\/api\/panel\/login/);
   assert.match(bootPy, /\/api\/panel\/snapshot/);
+  assert.match(bootPy, /\/api\/panel\/stream/);
+  assert.match(bootPy, /text\/event-stream/);
+  assert.match(bootPy, /Colab LLM 实时推理监控台/);
+  assert.match(bootPy, /prefers-color-scheme/);
   assert.match(bootPy, /"off":\s*"low"/);
   assert.match(bootPy, /path_only == "\/metrics"/);
   assert.match(bootPy, /"--parallel"/);

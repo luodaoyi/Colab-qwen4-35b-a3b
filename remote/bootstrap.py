@@ -809,6 +809,7 @@ import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs
 
 LISTEN_PORT = int(sys.argv[1])
 BACKEND_PORT = int(sys.argv[2])
@@ -1202,18 +1203,35 @@ PANEL_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Qwen4 G4 实时推理监控台</title>
+<title>Colab LLM 实时推理监控台</title>
 <style>
-  :root { --bg:#090d14; --card:#111824; --card2:#161f2e; --bd:#223047; --tx:#e6edf7; --mut:#8b9bb4; --acc:#38bdf8; --ok:#34d399; --warn:#fbbf24; --err:#f87171; --purp:#a78bfa; }
+  :root, :root[data-theme="dark"] {
+    --bg:#090d14; --card:#111824; --card2:#161f2e; --bd:#223047; --grid:#1e293b;
+    --tx:#e6edf7; --mut:#8b9bb4; --acc:#38bdf8; --ok:#34d399; --warn:#fbbf24; --err:#f87171; --purp:#a78bfa;
+    --log-tx:#cbd5e1; --bar-bg:#1e293b; --input-bg:#090d14;
+    --active-bg:#172554; --active-bd:#1d4ed8;
+    --badge-bg:#102a43; --badge-bd:#1e4976;
+    --badge-ok-bg:#064e3b; --badge-ok-bd:#047857;
+    --badge-purp-bg:#2e1065; --badge-purp-bd:#5b21b6;
+  }
+  :root[data-theme="light"] {
+    --bg:#f4f7fb; --card:#ffffff; --card2:#f8fafc; --bd:#dbe3ef; --grid:#e2e8f0;
+    --tx:#0f172a; --mut:#64748b; --acc:#0284c7; --ok:#059669; --warn:#d97706; --err:#dc2626; --purp:#7c3aed;
+    --log-tx:#334155; --bar-bg:#e2e8f0; --input-bg:#ffffff;
+    --active-bg:#eff6ff; --active-bd:#93c5fd;
+    --badge-bg:#e0f2fe; --badge-bd:#bae6fd;
+    --badge-ok-bg:#d1fae5; --badge-ok-bd:#a7f3d0;
+    --badge-purp-bg:#ede9fe; --badge-purp-bd:#ddd6fe;
+  }
   * { box-sizing:border-box; }
-  body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--tx); }
+  body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--tx); transition:background .2s,color .2s; }
   .wrap { max-width:1380px; margin:0 auto; padding:18px; }
   .top { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:14px; }
   .title { font-size:19px; font-weight:700; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
   .dot { width:9px; height:9px; border-radius:50%; background:var(--ok); box-shadow:0 0 8px var(--ok); display:inline-block; }
-  .badge { font-size:11.5px; padding:3px 9px; border-radius:999px; background:#102a43; color:var(--acc); border:1px solid #1e4976; }
-  .badge-ok { background:#064e3b; color:var(--ok); border-color:#047857; }
-  .badge-purp { background:#2e1065; color:var(--purp); border-color:#5b21b6; }
+  .badge { font-size:11.5px; padding:3px 9px; border-radius:999px; background:var(--badge-bg); color:var(--acc); border:1px solid var(--badge-bd); }
+  .badge-ok { background:var(--badge-ok-bg); color:var(--ok); border-color:var(--badge-ok-bd); }
+  .badge-purp { background:var(--badge-purp-bg); color:var(--purp); border-color:var(--badge-purp-bd); }
   .btn, select, input[type=text] { background:var(--card2); color:var(--tx); border:1px solid var(--bd); padding:6px 11px; border-radius:8px; font-size:12.5px; }
   .btn { cursor:pointer; }
   .btn:hover { border-color:var(--acc); }
@@ -1224,30 +1242,37 @@ PANEL_HTML = """<!doctype html>
   .lbl { color:var(--mut); font-size:12px; margin-bottom:5px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
   .val { font-size:22px; font-weight:700; letter-spacing:-0.3px; }
   .sub { color:var(--mut); font-size:12px; margin-top:6px; line-height:1.55; }
-  .bar { height:6px; background:#1e293b; border-radius:4px; overflow:hidden; margin-top:7px; }
+  .bar { height:6px; background:var(--bar-bg); border-radius:4px; overflow:hidden; margin-top:7px; }
   .bar > div { height:100%; background:linear-gradient(90deg,var(--acc),var(--ok)); transition:width .3s; }
   .strip { display:grid; grid-template-columns:repeat(auto-fit,minmax(145px,1fr)); gap:10px; margin-bottom:12px; }
   .mini { background:var(--card2); border:1px solid var(--bd); border-radius:10px; padding:10px 12px; }
   .mini .k { color:var(--mut); font-size:11px; }
   .mini .v { font-size:16px; font-weight:700; margin-top:3px; }
-  .active-bar { background:#172554; border:1px solid #1d4ed8; border-radius:10px; padding:10px 14px; margin-bottom:12px; font-size:12.5px; display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; }
+  .active-bar { background:var(--active-bg); border:1px solid var(--active-bd); border-radius:10px; padding:10px 14px; margin-bottom:12px; font-size:12.5px; display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; }
   table { width:100%; border-collapse:collapse; font-size:12px; }
   th, td { text-align:left; padding:7px 9px; border-bottom:1px solid var(--bd); white-space:nowrap; }
   th { color:var(--mut); font-weight:600; position:sticky; top:0; background:var(--card); }
   .scroll { overflow:auto; max-height:360px; }
-  pre { margin:0; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:11.5px; line-height:1.5; max-height:300px; overflow:auto; color:#cbd5e1; white-space:pre-wrap; word-break:break-all; }
+  pre { margin:0; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:11.5px; line-height:1.5; max-height:300px; overflow:auto; color:var(--log-tx); white-space:pre-wrap; word-break:break-all; }
   .tabs { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:10px; }
   .tab { background:transparent; color:var(--mut); border:1px solid var(--bd); padding:5px 12px; border-radius:8px; cursor:pointer; font-size:12px; }
-  .tab.on { background:#102a43; color:var(--acc); border-color:#1e4976; }
+  .tab.on { background:var(--badge-bg); color:var(--acc); border-color:var(--badge-bd); }
   .login-box { max-width:400px; margin:12vh auto; background:var(--card); border:1px solid var(--bd); border-radius:14px; padding:26px; }
-  input[type=password] { width:100%; padding:10px 12px; border-radius:8px; border:1px solid var(--bd); background:#090d14; color:var(--tx); font-size:14px; margin:12px 0; }
+  input[type=password] { width:100%; padding:10px 12px; border-radius:8px; border:1px solid var(--bd); background:var(--input-bg); color:var(--tx); font-size:14px; margin:12px 0; }
   .hide { display:none !important; }
   .ok { color:var(--ok); } .warn { color:var(--warn); } .err { color:var(--err); } .acc { color:var(--acc); }
 </style>
 </head>
 <body>
 <div id="loginView" class="login-box hide">
-  <div style="font-size:18px;font-weight:700;margin-bottom:6px;">Qwen4 G4 实时监控台</div>
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+    <div style="font-size:18px;font-weight:700;">Colab LLM 实时推理监控台</div>
+    <select id="loginThemeSel" onchange="setThemeMode(this.value)" title="主题模式">
+      <option value="system">跟随系统</option>
+      <option value="light">亮色</option>
+      <option value="dark">暗色</option>
+    </select>
+  </div>
   <div class="lbl">请输入 Endpoint API Token 登录查看 GPU、速度与会话详情</div>
   <input id="tokInput" type="password" placeholder="sk-colab-..." onkeydown="if(event.key==='Enter')doLogin()">
   <button class="btn btn-pri" style="width:100%;padding:10px;" onclick="doLogin()">登录面板</button>
@@ -1258,17 +1283,24 @@ PANEL_HTML = """<!doctype html>
   <div class="top">
     <div class="title">
       <span class="dot" id="liveDot"></span>
-      <span>Qwen4 G4 实时监控台</span>
+      <span>Colab LLM 实时推理监控台</span>
       <span id="mAlias" class="badge">Qwen4-35B-A3B</span>
       <span id="mEngine" class="badge badge-purp">infernix</span>
       <span id="mConc" class="badge badge-ok">0 / 8 并发</span>
       <span id="mUptime" class="badge">Uptime --</span>
+      <span id="streamStat" class="badge">连接中...</span>
     </div>
     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      <select id="themeSel" onchange="setThemeMode(this.value)" title="主题模式">
+        <option value="system">跟随系统</option>
+        <option value="light">亮色</option>
+        <option value="dark">暗色</option>
+      </select>
       <select id="ivSel" onchange="setIntervalSec(this.value)">
-        <option value="1000">1s 刷新</option>
-        <option value="2000" selected>2s 刷新</option>
-        <option value="5000">5s 刷新</option>
+        <option value="1000">1s 推送</option>
+        <option value="1500" selected>1.5s 推送</option>
+        <option value="3000">3s 推送</option>
+        <option value="5000">5s 推送</option>
       </select>
       <button id="benchBtn" class="btn btn-pri" onclick="runQuickTest()">一键测速</button>
       <button id="pauseBtn" class="btn" onclick="togglePause()">暂停</button>
@@ -1345,8 +1377,38 @@ PANEL_HTML = """<!doctype html>
 </div>
 
 <script>
-let paused = false, timer = null, intervalMs = 2000, activeTab = "log", lastData = null;
+let paused = false, es = null, intervalMs = 1500, activeTab = "log", lastData = null;
 const $ = (id) => document.getElementById(id);
+const themeMedia = window.matchMedia("(prefers-color-scheme: dark)");
+
+function applyTheme(mode) {
+  const resolved = mode === "system" ? (themeMedia.matches ? "dark" : "light") : mode;
+  document.documentElement.setAttribute("data-theme", resolved);
+  if ($("themeSel")) $("themeSel").value = mode;
+  if ($("loginThemeSel")) $("loginThemeSel").value = mode;
+  if (lastData) {
+    drawLineChart("tpChart", lastData.throughput_series, "decode_tps", "#38bdf8", 100, "tok/s");
+    drawLineChart("pwrChart", lastData.throughput_series, "power_w", "#fbbf24", 100, "W");
+  }
+}
+
+function setThemeMode(mode) {
+  const val = (mode === "light" || mode === "dark") ? mode : "system";
+  try { localStorage.setItem("colab_panel_theme", val); } catch (_) {}
+  applyTheme(val);
+}
+
+themeMedia.addEventListener("change", () => {
+  let saved = "system";
+  try { saved = localStorage.getItem("colab_panel_theme") || "system"; } catch (_) {}
+  if (saved === "system") applyTheme("system");
+});
+
+(function initTheme() {
+  let saved = "system";
+  try { saved = localStorage.getItem("colab_panel_theme") || "system"; } catch (_) {}
+  applyTheme(saved);
+})();
 
 function fmtUptime(sec) {
   if (sec == null) return "--";
@@ -1354,9 +1416,33 @@ function fmtUptime(sec) {
   return (h ? h + "h " : "") + m + "m " + s + "s";
 }
 
+function stopStream() {
+  if (es) { es.close(); es = null; }
+}
+
+function startStream() {
+  stopStream();
+  if (paused) return;
+  $("streamStat").textContent = "连接中...";
+  es = new EventSource("/api/panel/stream?interval=" + (intervalMs / 1000).toFixed(1));
+  es.onopen = () => {
+    $("liveDot").style.background = "var(--ok)";
+    $("streamStat").textContent = "SSE 实时流";
+  };
+  es.onmessage = (ev) => {
+    if (paused) return;
+    try { applySnapshot(JSON.parse(ev.data)); } catch (_) {}
+  };
+  es.onerror = () => {
+    if (paused) return;
+    $("liveDot").style.background = "var(--warn)";
+    $("streamStat").textContent = "重连中...";
+  };
+}
+
 function setIntervalSec(ms) {
-  intervalMs = Number(ms) || 2000;
-  if (!paused) { clearInterval(timer); timer = setInterval(refresh, intervalMs); }
+  intervalMs = Number(ms) || 1500;
+  if (!paused) startStream();
 }
 
 async function doLogin() {
@@ -1372,8 +1458,8 @@ async function doLogin() {
 }
 
 async function doLogout() {
+  stopStream();
   await fetch("/api/panel/logout", { method: "POST" });
-  clearInterval(timer);
   $("appView").classList.add("hide");
   $("loginView").classList.remove("hide");
 }
@@ -1382,6 +1468,12 @@ function togglePause() {
   paused = !paused;
   $("pauseBtn").textContent = paused ? "恢复" : "暂停";
   $("liveDot").style.background = paused ? "var(--warn)" : "var(--ok)";
+  if (paused) {
+    stopStream();
+    $("streamStat").textContent = "已暂停";
+  } else {
+    startStream();
+  }
 }
 
 function switchTab(t) {
@@ -1404,14 +1496,17 @@ function renderBottom() {
 function drawLineChart(svgId, series, key, color, maxFloor, unit) {
   const svg = $(svgId);
   if (!series || series.length === 0) { svg.innerHTML = ""; return 0; }
+  const cs = getComputedStyle(document.documentElement);
+  const gridCol = (cs.getPropertyValue("--grid") || "#1e293b").trim();
+  const mutCol = (cs.getPropertyValue("--mut") || "#64748b").trim();
   const vals = series.map(s => Number(s[key] || 0));
   const maxV = Math.max(maxFloor, ...vals);
   const w = 640, h = 140, padL = 42, padR = 10, padT = 10, padB = 18;
   const grid = [0, 0.5, 1].map(f => {
     const y = padT + (1 - f) * (h - padT - padB);
     const v = Math.round(maxV * f);
-    return '<line x1="' + padL + '" y1="' + y + '" x2="' + (w - padR) + '" y2="' + y + '" stroke="#1e293b" stroke-width="1"/>' +
-           '<text x="4" y="' + (y + 4) + '" fill="#64748b" font-size="10">' + v + '</text>';
+    return '<line x1="' + padL + '" y1="' + y + '" x2="' + (w - padR) + '" y2="' + y + '" stroke="' + gridCol + '" stroke-width="1"/>' +
+           '<text x="4" y="' + (y + 4) + '" fill="' + mutCol + '" font-size="10">' + v + '</text>';
   }).join("");
   const pts = vals.map((v, i) => {
     const x = padL + (i / Math.max(1, vals.length - 1)) * (w - padL - padR);
@@ -1455,12 +1550,15 @@ async function refresh() {
   if (paused) return;
   const r = await fetch("/api/panel/snapshot", { cache: "no-store" });
   if (r.status === 401) {
-    clearInterval(timer);
+    stopStream();
     $("appView").classList.add("hide");
     $("loginView").classList.remove("hide");
     return;
   }
-  const d = await r.json();
+  applySnapshot(await r.json());
+}
+
+function applySnapshot(d) {
   lastData = d;
   const g = d.prom_metrics?.gauges || {};
 
@@ -1534,8 +1632,7 @@ async function initApp() {
   $("loginView").classList.add("hide");
   $("appView").classList.remove("hide");
   await refresh();
-  clearInterval(timer);
-  timer = setInterval(refresh, intervalMs);
+  startStream();
 }
 
 (async () => {
@@ -1645,6 +1742,31 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 return
             self._send_json(200, collect_snapshot())
             return
+
+        if self.command == "GET" and path_only == "/api/panel/stream":
+            if not self._is_authorized():
+                self._send_json(401, {"ok": False, "error": "Unauthorized"})
+                return
+            qs = parse_qs(self.path.partition("?")[2])
+            try:
+                interval = float((qs.get("interval") or ["1.5"])[0])
+            except Exception:
+                interval = 1.5
+            interval = max(0.5, min(10.0, interval))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            try:
+                while True:
+                    payload = ("data: " + json.dumps(collect_snapshot(), ensure_ascii=False) + "\n\n").encode("utf-8")
+                    self.wfile.write(f"{len(payload):x}\r\n".encode("ascii") + payload + b"\r\n")
+                    self.wfile.flush()
+                    time.sleep(interval)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
 
         if (path_only.startswith("/v1/") or path_only == "/props") and not self._is_authorized():
             self._send_json(401, {"error": {"code": 401, "message": "Invalid API Key"}})
