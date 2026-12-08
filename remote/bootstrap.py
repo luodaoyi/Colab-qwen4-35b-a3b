@@ -946,7 +946,7 @@ def normalize_payload(raw_bytes, path_only=""):
 
 
 def rewrite_response_json(path_only, raw_bytes):
-    if not MODEL_ALIAS or not raw_bytes:
+    if not raw_bytes:
         return raw_bytes
     try:
         data = json.loads(raw_bytes.decode("utf-8"))
@@ -961,13 +961,30 @@ def rewrite_response_json(path_only, raw_bytes):
             if isinstance(data.get(list_key), list):
                 for item in data[list_key]:
                     if isinstance(item, dict):
-                        if "id" in item and item["id"] != MODEL_ALIAS:
-                            item["id"] = MODEL_ALIAS
+                        if MODEL_ALIAS:
+                            if "id" in item and item["id"] != MODEL_ALIAS:
+                                item["id"] = MODEL_ALIAS
+                                changed = True
+                            if "name" in item and item["name"] != MODEL_ALIAS:
+                                item["name"] = MODEL_ALIAS
+                                changed = True
+                        meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+                        ctx_len = int(item.get("max_model_len") or meta.get("n_ctx") or 1048576)
+                        max_out = min(131072, ctx_len)
+                        if item.get("context_length") != ctx_len:
+                            item["context_length"] = ctx_len
                             changed = True
-                        if "name" in item and item["name"] != MODEL_ALIAS:
-                            item["name"] = MODEL_ALIAS
+                        if item.get("max_output_tokens") != max_out:
+                            item["max_output_tokens"] = max_out
                             changed = True
-    elif path_only.startswith("/v1/") and isinstance(data.get("model"), str) and data["model"] != MODEL_ALIAS:
+                        if item.get("max_completion_tokens") != max_out:
+                            item["max_completion_tokens"] = max_out
+                            changed = True
+                        tp = item.get("top_provider") if isinstance(item.get("top_provider"), dict) else {}
+                        if tp.get("context_length") != ctx_len or tp.get("max_completion_tokens") != max_out:
+                            item["top_provider"] = {**tp, "context_length": ctx_len, "max_completion_tokens": max_out}
+                            changed = True
+    elif MODEL_ALIAS and path_only.startswith("/v1/") and isinstance(data.get("model"), str) and data["model"] != MODEL_ALIAS:
         data["model"] = MODEL_ALIAS
         changed = True
 
