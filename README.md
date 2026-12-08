@@ -3,7 +3,7 @@
 面向 **Google Colab G4 (`RTX PRO 6000 Blackwell 96GB`)** 的通用大模型一键部署与本机 CLI 工具。默认开箱即用 **`Infernix`（`NVFP4-Dense8` + `DFlash2` 投机解码 + `INT8 KV Cache` + 1M 原生上下文 + 4M 共享显存 KV 池 + 8 路并发 + 无损视觉识图）**，同时支持自动识别 Hugging Face 任意魔改版仓库的 **`llama.cpp` (GGUF)** 与 **`vLLM` (Safetensors)**，并通过内置安全反代暴露统一的 OpenAI / Anthropic 兼容公网端点与 SSE 实时监控后台。
 
 > 🌐 **在线展示页（GitHub Pages）**：https://luodaoyi.github.io/qwen4-35b-a3b/  
-> 内含本模型通过 DeepSeek Harness 实测生成的 **Three.js 3D 交互作品**（[鹈鹕骑自行车](./docs/demos/pelican-bicycle.html)）及监控台实拍图。
+> 内含本模型通过 DeepSeek Harness 实测生成的 **Three.js 3D 交互作品**（[鹈鹕骑自行车](./docs/demos/pelican-bicycle.html)、[骑行少女](./docs/demos/girl-bicycle.html)）及监控台实拍图。
 
 ---
 
