@@ -119,4 +119,23 @@ test('bootstrap.py configures infernix, CUDA 13.4+, parallel=1, auth, /metrics b
   assert.match(bootPy, /"max":\s*"xhigh"/);
   assert.match(bootPy, /"minimal":\s*"low"/);
   assert.match(bootPy, /"none":\s*"low"/);
+  assert.match(bootPy, /"--loop-adapter"/);
+  assert.match(bootPy, /"--loop-passes"/);
+  assert.match(bootPy, /id="liveFloat"/);
+  assert.match(bootPy, /id="loopStrip"/);
+});
+
+test('mergeConfig parses loop flags and PANEL_HTML embedded JavaScript parses cleanly', () => {
+  const example = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.example.json'), 'utf8'));
+  const mLoop = mergeConfig(example, {}, { loop: 'on', 'loop-passes': '3', 'kv-capacity': '3670016' });
+  assert.equal(mLoop.infernix_loop_enabled, true);
+  assert.equal(mLoop.infernix_loop_passes, 3);
+  assert.equal(mLoop.infernix_kv_capacity, '3670016');
+
+  const bootPy = fs.readFileSync(path.join(ROOT, 'remote', 'bootstrap.py'), 'utf8');
+  const htmlMatch = bootPy.match(/PANEL_HTML = """([\s\S]*?)"""/);
+  assert.ok(htmlMatch, 'PANEL_HTML should exist in bootstrap.py');
+  const scriptMatch = htmlMatch[1].match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, '<script> block should exist in PANEL_HTML');
+  assert.doesNotThrow(() => new Function(scriptMatch[1]));
 });

@@ -563,6 +563,24 @@ def start_infernix_server(cfg: dict[str, Any], files: list[dict[str, Any]], back
     ngram_residency = str(cfg.get("infernix_ngram_residency", "ram"))
     use_vision = bool(cfg.get("infernix_vision", True))
 
+    raw_loop = cfg.get("infernix_loop_enabled", False)
+    loop_enabled = raw_loop is True or str(raw_loop).strip().lower() in ("true", "on", "yes", "1")
+    loop_repo = str(cfg.get("infernix_loop_repo") or "sliderforthewin/Looped-Qwen4-35B-A3B").strip()
+    loop_file = str(cfg.get("infernix_loop_file") or "ckpt_best.safetensors").strip()
+    loop_passes = max(1, min(8, int(cfg.get("infernix_loop_passes", 2) or 2)))
+    loop_prompt_split = bool(cfg.get("infernix_loop_prompt_split", False))
+    loop_adapter_path: Path | None = None
+    if loop_enabled and "--loop-adapter" in help_text:
+        adapter_dir = Path("/content/adapters") / loop_repo.split("/")[-1]
+        adapter_dir.mkdir(parents=True, exist_ok=True)
+        loop_adapter_path = hf_download_file(loop_repo, loop_file, adapter_dir, hf_token)
+        if loop_file.endswith(".safetensors"):
+            json_name = loop_file[:-12] + ".json"
+            try:
+                hf_download_file(loop_repo, json_name, adapter_dir, hf_token)
+            except Exception as exc:
+                log(f"Warning: companion loop config {json_name} download skipped: {exc}")
+
     cmd = [str(infernix_bin), str(model_path)]
     if "--host" in help_text and "--port" in help_text:
         cmd.extend(["--host", "127.0.0.1", "--port", str(backend_port)])
@@ -591,11 +609,17 @@ def start_infernix_server(cfg: dict[str, Any], files: list[dict[str, Any]], back
         cmd.append("--lm-head-draft")
     if use_vision and "--vision" in help_text:
         cmd.append("--vision")
+    if loop_adapter_path and "--loop-adapter" in help_text:
+        cmd.extend(["--loop-adapter", str(loop_adapter_path)])
+        if "--loop-passes" in help_text:
+            cmd.extend(["--loop-passes", str(loop_passes)])
+        if loop_prompt_split and "--loop-prompt-split" in help_text:
+            cmd.append("--loop-prompt-split")
 
     env = os.environ.copy()
     env["LD_LIBRARY_PATH"] = f"{cuda_root / 'lib64'}:{env.get('LD_LIBRARY_PATH', '')}"
 
-    log(f"Starting infernix-serve (kv={kv_dtype}, kv_cap={kv_cap}, spec={spec_mode}, ctx={max_ctx}, conc={max_conc}, vision={use_vision})...")
+    log(f"Starting infernix-serve (kv={kv_dtype}, kv_cap={kv_cap}, spec={spec_mode}, ctx={max_ctx}, conc={max_conc}, vision={use_vision}, loop={bool(loop_adapter_path)}, loop_passes={loop_passes})...")
     log_f = open(SERVER_LOG, "w", encoding="utf-8")
     proc = subprocess.Popen(
         cmd,
@@ -612,6 +636,10 @@ def start_infernix_server(cfg: dict[str, Any], files: list[dict[str, Any]], back
         "mmproj_file": ngram_file or "bundled-vision",
         "multimodal": use_vision,
         "ctx_size": max_ctx,
+        "loop_enabled": bool(loop_adapter_path),
+        "loop_repo": loop_repo if loop_adapter_path else "",
+        "loop_file": loop_file if loop_adapter_path else "",
+        "loop_passes": loop_passes if loop_adapter_path else 1,
     }
 
 
@@ -1299,10 +1327,39 @@ def collect_snapshot():
         "ctx_capacity": "",
         "vram_detail": "",
         "prefix_cache": "",
+        "loop": {
+            "enabled": False,
+            "adapter": "",
+            "file": "",
+            "passes": 1,
+            "max_trained_passes": None,
+            "layers": "",
+            "vram_mib": 0,
+            "prompt_split": False,
+            "detail": "",
+        },
     }
     started = {}
     recent_requests = []
     throughput_series = []
+
+    try:
+        ps_out = subprocess.check_output(["pgrep", "-af", "infernix-serve"], text=True, timeout=2)
+        for pl in ps_out.splitlines():
+            if "--loop-adapter" in pl:
+                engine_meta["loop"]["enabled"] = True
+                m_la = re.search(r"--loop-adapter\s+(\S+)", pl)
+                if m_la:
+                    p_la = Path(m_la.group(1))
+                    engine_meta["loop"]["file"] = p_la.name
+                    engine_meta["loop"]["adapter"] = p_la.parent.name if p_la.parent.name not in ("", "/", "adapters") else p_la.stem
+                m_lp = re.search(r"--loop-passes\s+(\d+)", pl)
+                if m_lp:
+                    engine_meta["loop"]["passes"] = int(m_lp.group(1))
+                engine_meta["loop"]["prompt_split"] = "--loop-prompt-split" in pl
+                break
+    except Exception:
+        pass
 
     for line in lines:
         if "INFO  engine | VRAM:" in line:
@@ -1311,6 +1368,22 @@ def collect_snapshot():
             engine_meta["ctx_capacity"] = line.split("capacity |", 1)[1].strip()
         elif "INFO  prefix cache |" in line:
             engine_meta["prefix_cache"] = line.split("prefix cache |", 1)[1].strip()
+        elif "INFO  engine | loop adapter " in line:
+            detail = line.split("INFO  engine | loop adapter ", 1)[1].strip()
+            engine_meta["loop"]["enabled"] = True
+            engine_meta["loop"]["detail"] = detail
+            m_ad = re.match(r"^([^:]+):\s*(\d+)\s+passes\s+over\s+layers\s+([0-9-]+)", detail)
+            if m_ad:
+                if not engine_meta["loop"]["adapter"]:
+                    engine_meta["loop"]["adapter"] = Path(m_ad.group(1).strip()).name
+                engine_meta["loop"]["passes"] = int(m_ad.group(2))
+                engine_meta["loop"]["layers"] = m_ad.group(3)
+            m_tr = re.search(r"trained up to\s+(\d+)", detail)
+            if m_tr:
+                engine_meta["loop"]["max_trained_passes"] = int(m_tr.group(1))
+            m_vm = re.search(r"(\d+)\s+MiB\s+of\s+VRAM", detail)
+            if m_vm:
+                engine_meta["loop"]["vram_mib"] = int(m_vm.group(1))
 
         m_start = re.match(r"^\d{4}-\d{2}-\d{2}\s+(\d{2}:\d{2}:\d{2})\.\d+\s+INFO\s+req#(\d+)\s+started\s+\|\s+(.*)$", line)
         if m_start:
@@ -1500,9 +1573,35 @@ PANEL_HTML = """<!doctype html>
   .kpi-cell .k { color:var(--mut); font-size:11.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .kpi-cell .v { font-size:18px; font-weight:700; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; line-height:1.25; }
   .kpi-cell .d { color:var(--mut); font-size:11.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  .active-bar { position:fixed; right:20px; bottom:20px; z-index:999; width:min(440px,calc(100vw - 32px)); background:var(--active-bg); border:1px solid var(--active-bd); border-radius:12px; padding:12px 14px; font-size:12px; box-shadow:0 10px 28px rgba(0,0,0,.22); backdrop-filter:blur(10px); display:flex; flex-direction:column; gap:6px; }
-  .active-head { display:flex; justify-content:space-between; align-items:center; font-weight:600; color:var(--acc); }
-  .active-item { color:var(--tx); opacity:.92; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .loop-strip { background:var(--card); border:1px solid var(--bd); border-radius:10px; padding:8px 14px; margin-bottom:12px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; font-size:12px; box-shadow:var(--shadow); }
+  .loop-strip.on { border-color:var(--badge-bd); background:linear-gradient(90deg,var(--card),var(--active-bg)); }
+  .loop-strip-l { display:flex; align-items:center; gap:8px; flex-wrap:wrap; min-width:0; }
+  .loop-strip-r { display:flex; align-items:center; gap:6px; flex-wrap:wrap; color:var(--mut); font-size:11.5px; }
+  .live-float { position:fixed; right:18px; bottom:18px; z-index:999; width:410px; max-width:calc(100vw - 28px); background:var(--card); border:1px solid var(--bd); border-radius:12px; box-shadow:0 10px 30px rgba(0,0,0,.22); backdrop-filter:blur(10px); overflow:hidden; transition:border-color .2s, box-shadow .2s; }
+  .live-float.busy { border-color:var(--active-bd); box-shadow:0 10px 32px rgba(56,189,248,.22); }
+  .live-float.collapsed { width:auto; min-width:240px; }
+  .live-float.collapsed .lf-body { display:none; }
+  .lf-head { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:9px 12px; background:var(--card2); border-bottom:1px solid var(--bd); cursor:pointer; user-select:none; font-size:12.5px; font-weight:600; }
+  .live-float.collapsed .lf-head { border-bottom:none; }
+  .lf-head-l { display:flex; align-items:center; gap:7px; min-width:0; }
+  .lf-dot { width:8px; height:8px; border-radius:50%; background:var(--mut); flex-shrink:0; }
+  .live-float.busy .lf-dot { background:var(--ok); box-shadow:0 0 0 3px rgba(34,197,94,.24); }
+  .lf-head-r { display:flex; align-items:center; gap:6px; flex-shrink:0; }
+  .lf-btn { background:transparent; border:1px solid var(--bd); color:var(--mut); border-radius:6px; padding:2px 7px; font-size:11px; cursor:pointer; }
+  .lf-btn:hover { color:var(--tx); border-color:var(--acc); }
+  .lf-body { padding:10px 12px; font-size:12px; }
+  .lf-cur { padding:8px 10px; border-radius:8px; background:var(--active-bg); border:1px solid var(--active-bd); margin-bottom:8px; }
+  .lf-cur.idle { background:var(--card2); border-color:var(--bd); color:var(--mut); }
+  .lf-cur-top { display:flex; align-items:center; justify-content:space-between; gap:6px; font-weight:600; margin-bottom:5px; }
+  .lf-pills { display:flex; flex-wrap:wrap; gap:5px; }
+  .lf-active-line { margin-top:5px; font-size:11px; color:var(--tx); opacity:.9; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .lf-prog { height:5px; border-radius:4px; background:var(--bar-bg); overflow:hidden; margin-top:6px; }
+  .lf-prog > div { height:100%; background:linear-gradient(90deg,var(--acc),var(--ok)); transition:width .3s; }
+  .lf-hist-hdr { font-size:11px; color:var(--mut); margin-bottom:5px; display:flex; justify-content:space-between; }
+  .lf-hist { max-height:230px; overflow-y:auto; display:flex; flex-direction:column; gap:5px; }
+  .lf-item { padding:6px 8px; border-radius:7px; background:var(--card2); border:1px solid var(--bd); font-size:11.5px; line-height:1.4; }
+  .lf-item-top { display:flex; align-items:center; justify-content:space-between; gap:6px; margin-bottom:2px; }
+  .lf-item-meta { color:var(--mut); font-size:11px; display:flex; flex-wrap:wrap; gap:6px; }
   table { width:100%; border-collapse:collapse; font-size:12px; }
   th, td { text-align:left; padding:7px 9px; border-bottom:1px solid var(--bd); white-space:nowrap; }
   th { color:var(--mut); font-weight:600; position:sticky; top:0; background:var(--card); }
@@ -1541,6 +1640,7 @@ PANEL_HTML = """<!doctype html>
       <span id="mAlias" class="badge">Qwen4-35B-A3B</span>
       <span id="mEngine" class="badge badge-purp">infernix</span>
       <span id="mSpecBadge" class="badge">KV --</span>
+      <span id="mLoopBadge" class="badge">Loop --</span>
       <span id="mConc" class="badge badge-ok">0 / 8 并发</span>
       <span id="mUptime" class="badge">Uptime --</span>
       <span id="streamStat" class="badge">连接中...</span>
@@ -1563,7 +1663,13 @@ PANEL_HTML = """<!doctype html>
     </div>
   </div>
 
-  <div id="activeBar" class="active-bar hide"></div>
+  <div id="loopStrip" class="loop-strip">
+    <div class="loop-strip-l">
+      <strong id="loopTitle">Loop 外挂: 检测中...</strong>
+      <span id="loopMeta" class="pill">--</span>
+    </div>
+    <div id="loopRight" class="loop-strip-r">--</div>
+  </div>
 
   <div class="grid4">
     <div class="card">
@@ -1656,11 +1762,177 @@ PANEL_HTML = """<!doctype html>
     </div>
     <pre id="logBox"></pre>
   </div>
+
+  <div id="liveFloat" class="live-float">
+    <div class="lf-head" onclick="toggleLiveTips()">
+      <div class="lf-head-l">
+        <span class="lf-dot"></span>
+        <span id="lfHeadTitle">实时 Tips · 空闲</span>
+      </div>
+      <div class="lf-head-r">
+        <span id="lfCount" class="pill">0</span>
+        <button class="lf-btn" onclick="clearLiveTips(event)">清空</button>
+        <button id="lfToggleBtn" class="lf-btn">收起</button>
+      </div>
+    </div>
+    <div class="lf-body">
+      <div id="lfCur" class="lf-cur idle">等待新的推理任务...</div>
+      <div class="lf-hist-hdr"><span>最近推理历史</span><span id="lfHistHint">自动记录 · 实时同步</span></div>
+      <div id="lfHist" class="lf-hist"><div class="sub" style="margin:0;min-height:0;">暂无推理历史</div></div>
+    </div>
+  </div>
 </div>
 
 <script>
 let paused = false, es = null, intervalMs = 1500, activeTab = "log", lastData = null;
+let tipHistory = [];
+const dismissedReqIds = new Set();
 const $ = (id) => document.getElementById(id);
+
+function escHtml(s) {
+  const q = String.fromCharCode(34);
+  return String(s ?? "").replace(/[&<>"]/g, (c) => (c === q ? "&quot;" : ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c] || c)));
+}
+
+function setTipsCollapsed(collapsed) {
+  const el = $("liveFloat"), btn = $("lfToggleBtn");
+  if (!el) return;
+  el.classList.toggle("collapsed", !!collapsed);
+  if (btn) btn.textContent = collapsed ? "展开" : "收起";
+  try { localStorage.setItem("qwen4_tips_collapsed", collapsed ? "1" : "0"); } catch (_) {}
+}
+
+function toggleLiveTips() {
+  const el = $("liveFloat");
+  if (!el) return;
+  setTipsCollapsed(!el.classList.contains("collapsed"));
+}
+
+function clearLiveTips(ev) {
+  if (ev) ev.stopPropagation();
+  tipHistory = [];
+  const reqs = lastData?.recent_requests || [];
+  reqs.forEach((r) => { if (r && r.id != null) dismissedReqIds.add(String(r.id)); });
+  renderLiveTips(lastData || {});
+}
+
+(function initTipsCollapse() {
+  try {
+    if (localStorage.getItem("qwen4_tips_collapsed") === "1") setTipsCollapsed(true);
+  } catch (_) {}
+})();
+
+function renderLoopStatus(d) {
+  const lp = d?.engine?.loop || {};
+  const badge = $("mLoopBadge"), strip = $("loopStrip"), title = $("loopTitle"), meta = $("loopMeta"), right = $("loopRight");
+  const running = (d?.prom_metrics?.gauges?.infernix_requests_running) ?? (d?.active_requests?.length || 0);
+  if (lp.enabled) {
+    const adapterName = lp.adapter || "Looped-Qwen4-35B-A3B";
+    const fileName = lp.file || "ckpt_best.safetensors";
+    const passes = lp.passes || 2;
+    const layers = lp.layers || "12-27";
+    const vramTxt = lp.vram_mib ? (lp.vram_mib + " MiB") : "49 MiB";
+    if (badge) {
+      badge.textContent = "Loop T=" + passes + " · " + adapterName;
+      badge.className = "badge badge-purp";
+    }
+    if (strip) strip.classList.add("on");
+    if (title) title.textContent = "Loop 外挂已加载: " + adapterName + " (" + fileName + ")";
+    if (meta) meta.innerHTML = "<b>T=" + passes + " passes</b> · Layers " + escHtml(layers) + (lp.max_trained_passes ? (" (训练上限 T=" + lp.max_trained_passes + ")") : "") + " · " + escHtml(vramTxt) + (lp.prompt_split ? " · PromptSplit" : "");
+    if (right) right.textContent = running > 0 ? ("⚡ Loop 运行中 (" + running + " 路推理)") : "✅ 已挂载就绪 · 等待请求";
+  } else {
+    if (badge) {
+      badge.textContent = "Loop 未开启";
+      badge.className = "badge";
+    }
+    if (strip) strip.classList.remove("on");
+    if (title) title.textContent = "Loop 外挂: 未加载（标准直通模式 T=1）";
+    if (meta) meta.textContent = "启动时可用 --loop on --loop-passes 2 开启";
+    if (right) right.textContent = running > 0 ? ("⚡ 标准推理中 (" + running + " 路)") : "空闲就绪";
+  }
+}
+
+function renderLiveTips(d) {
+  const box = $("liveFloat"), headTitle = $("lfHeadTitle"), cntEl = $("lfCount"), curEl = $("lfCur"), histEl = $("lfHist");
+  if (!box || !curEl || !histEl) return;
+  const act = Array.isArray(d?.active_requests) ? d.active_requests : [];
+  const reqs = Array.isArray(d?.recent_requests) ? d.recent_requests : [];
+  const tp = Array.isArray(d?.throughput_series) && d.throughput_series.length ? d.throughput_series[d.throughput_series.length - 1] : null;
+  const g = d?.prom_metrics?.gauges || {};
+  const running = Number(g.infernix_requests_running ?? act.length ?? 0);
+  const maxConc = Number(g.infernix_max_concurrency ?? 8);
+  const lp = d?.engine?.loop || {};
+  const isBusy = running > 0 || act.length > 0;
+
+  for (let i = reqs.length - 1; i >= 0; i -= 1) {
+    const r = reqs[i];
+    if (!r || r.id == null) continue;
+    const id = String(r.id);
+    if (dismissedReqIds.has(id)) continue;
+    const item = {
+      id,
+      time: r.time || "--",
+      protocol: r.protocol || "",
+      finish: r.finish || "stop",
+      prompt: r.prompt || "--",
+      cache: r.cache || "--",
+      output: r.output || "0",
+      ttft: r.ttft || "--",
+      total: r.total || "--",
+      prefill: r.prefill || "--",
+      decode: r.decode || "--",
+      dflash2: r.dflash2 || "",
+    };
+    const idx = tipHistory.findIndex((h) => h.id === id);
+    if (idx >= 0) tipHistory[idx] = item;
+    else tipHistory.unshift(item);
+  }
+  if (tipHistory.length > 30) tipHistory.length = 30;
+
+  box.classList.toggle("busy", isBusy);
+  if (cntEl) cntEl.textContent = String(tipHistory.length);
+
+  const liveDec = tp && tp.decode_tps > 0 ? tp.decode_tps.toFixed(1) : (d?.analytics?.kernels?.decode_eff_tps || 0);
+  const livePre = tp && tp.prefill_tps > 0 ? tp.prefill_tps.toFixed(1) : null;
+  const loopTag = lp.enabled ? ("Loop T=" + (lp.passes || 2)) : "标准 T=1";
+
+  if (isBusy) {
+    const busyCount = Math.max(running, act.length);
+    if (headTitle) headTitle.textContent = "推理中 · " + busyCount + " 路 · " + liveDec + " tok/s";
+    curEl.className = "lf-cur";
+    const pct = Math.min(100, Math.round((busyCount / Math.max(1, maxConc)) * 100));
+    curEl.innerHTML =
+      '<div class="lf-cur-top"><span>⚡ 正在推理 (' + busyCount + '/' + maxConc + ' 并发)</span><span class="ok">' + escHtml(liveDec) + ' tok/s</span></div>' +
+      '<div class="lf-pills">' +
+        '<span class="pill"><b>' + escHtml(loopTag) + '</b></span>' +
+        (livePre ? ('<span class="pill">Prefill ' + escHtml(livePre) + ' tok/s</span>') : '') +
+        '<span class="pill">累计产出 ' + Number(d?.analytics?.kv?.generation_tokens_total || 0).toLocaleString() + ' tok</span>' +
+      '</div>' +
+      '<div class="lf-prog"><div style="width:' + Math.max(18, pct) + '%"></div></div>' +
+      act.slice(0, 3).map((a) => '<div class="lf-active-line">#' + escHtml(a.id) + ' (' + escHtml(a.time) + ') · ' + escHtml(a.info) + '</div>').join("");
+  } else {
+    const latest = tipHistory[0];
+    if (headTitle) {
+      headTitle.textContent = latest ? ("空闲 · 最近 " + latest.decode) : ("实时 Tips · 空闲 (" + loopTag + ")");
+    }
+    curEl.className = "lf-cur idle";
+    curEl.innerHTML = latest
+      ? ('<div>上一条 #' + escHtml(latest.id) + ': <b>' + escHtml(latest.output) + ' tok</b> · ' + escHtml(latest.decode) + ' · 首字 ' + escHtml(latest.ttft) + ' · ' + escHtml(loopTag) + '</div>')
+      : ('<div>当前空闲 · ' + escHtml(loopTag) + ' · 等待新请求...</div>');
+  }
+
+  if (!tipHistory.length) {
+    histEl.innerHTML = '<div class="sub" style="margin:0;min-height:0;">暂无推理历史</div>';
+  } else {
+    histEl.innerHTML = tipHistory.map((h) => {
+      const fCls = /cancel|fail|err/i.test(h.finish) ? "err" : (/length/i.test(h.finish) ? "warn" : "ok");
+      return '<div class="lf-item">' +
+        '<div class="lf-item-top"><span><strong>#' + escHtml(h.id) + '</strong> · ' + escHtml(h.time) + '</span><span class="' + fCls + '">' + escHtml(h.finish) + ' · ' + escHtml(h.decode) + '</span></div>' +
+        '<div class="lf-item-meta"><span>P:' + escHtml(h.prompt) + '</span><span>缓存:' + escHtml(h.cache) + '</span><span>O:' + escHtml(h.output) + '</span><span>首字:' + escHtml(h.ttft) + '</span><span>总:' + escHtml(h.total) + '</span>' + (h.dflash2 ? ('<span>DF2:' + escHtml(h.dflash2) + '</span>') : '') + '</div>' +
+      '</div>';
+    }).join("");
+  }
+}
 const themeMedia = window.matchMedia("(prefers-color-scheme: dark)");
 
 function applyTheme(mode) {
@@ -1907,14 +2179,8 @@ function applySnapshot(d) {
     $("hostSub").textContent = "磁盘已用 " + d.host.disk_used_gib + " / " + d.host.disk_total_gib + " GiB (剩余 " + d.host.disk_free_gib + " GiB)";
   }
 
-  const act = d.active_requests || [];
-  if (act.length > 0) {
-    $("activeBar").classList.remove("hide");
-    $("activeBar").innerHTML = "<div class='active-head'><span>⚡ 正在推理 (" + act.length + " 路)</span><span>" + act[0].time + "</span></div>" +
-      act.slice(0, 4).map(a => "<div class='active-item'>#" + a.id + " · " + a.info + "</div>").join("");
-  } else {
-    $("activeBar").classList.add("hide");
-  }
+  renderLoopStatus(d);
+  renderLiveTips(d);
 
   const fmtMs = (v) => {
     if (v == null) return "--";
@@ -2307,6 +2573,10 @@ def main() -> int:
         "mmproj_file": meta["mmproj_file"],
         "multimodal": meta["multimodal"],
         "ctx_size": meta["ctx_size"],
+        "loop_enabled": bool(meta.get("loop_enabled", False)),
+        "loop_repo": meta.get("loop_repo", ""),
+        "loop_file": meta.get("loop_file", ""),
+        "loop_passes": int(meta.get("loop_passes", 1) or 1),
         "public_url": public_url,
         "api_key": cfg["api_key"],
         "gpu_info": gpu_info,

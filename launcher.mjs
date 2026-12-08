@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
+import readline from 'node:readline/promises';
+import { stdin as input, stdout as output } from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { colabPanel, executeRemoteBootstrap, extractLauncherResult } from './lib/colab-client.mjs';
 
@@ -52,6 +54,18 @@ export function mergeConfig(exampleCfg, localCfg = {}, flags = {}) {
     ctx: ['ctx_size', (v) => Number(v)],
     kv: ['kv_cache_type', String],
     concurrency: ['infernix_max_concurrency', (v) => Number(v)],
+    'kv-capacity': ['infernix_kv_capacity', String],
+    loop: ['infernix_loop_enabled', (v) => {
+      if (v === true) return true;
+      const s = String(v).trim().toLowerCase();
+      if (s === 'true' || s === 'on' || s === 'yes' || s === '1') return true;
+      if (s === 'false' || s === 'off' || s === 'no' || s === '0') return false;
+      return 'ask';
+    }],
+    'loop-passes': ['infernix_loop_passes', (v) => Math.max(1, Math.min(8, Number(v) || 2))],
+    'loop-repo': ['infernix_loop_repo', String],
+    'loop-file': ['infernix_loop_file', String],
+    'loop-prompt-split': ['infernix_loop_prompt_split', (v) => v === true || String(v).toLowerCase() === 'true'],
     gpu: ['accelerator', (v) => String(v).toUpperCase()],
     shape: ['shape', (v) => String(v).toUpperCase()],
     port: ['port', (v) => Number(v)],
@@ -174,10 +188,46 @@ async function acquireRuntime(cfg) {
   }
 }
 
+async function promptLoopChoiceIfNeeded(cfg, flags) {
+  const mode = cfg.infernix_loop_enabled;
+  if (mode !== 'ask') return;
+  if (!input.isTTY) {
+    cfg.infernix_loop_enabled = false;
+    console.log('[loop] 非交互终端，默认关闭 Loop 外挂（可通过 --loop on --loop-passes 2 开启）');
+    return;
+  }
+  const rl = readline.createInterface({ input, output });
+  try {
+    console.log('\n[loop] 是否开启 Loop 隐空间循环深度外挂 (sliderforthewin/Looped-Qwen4-35B-A3B v2.2)?');
+    console.log('  [0] 关闭 Loop（标准模式，6M KV，最高吞吐）');
+    console.log('  [2] 开启 Loop T=2（推荐：平衡深度与速度，4M KV，~540 tok/s）');
+    console.log('  [3] 开启 Loop T=3（最深循环：最强编码/推理深度，3.5M KV）');
+    const ans = (await rl.question('请选择 [0/2/3] (默认 2): ')).trim();
+    if (ans === '0' || ans.toLowerCase() === 'n' || ans.toLowerCase() === 'no') {
+      cfg.infernix_loop_enabled = false;
+      if (!flags['kv-capacity']) cfg.infernix_kv_capacity = '6291456';
+      console.log('[loop] 已选择：关闭 Loop（KV 容量 6M）');
+    } else if (ans === '3') {
+      cfg.infernix_loop_enabled = true;
+      cfg.infernix_loop_passes = 3;
+      if (!flags['kv-capacity']) cfg.infernix_kv_capacity = '3670016';
+      console.log('[loop] 已选择：开启 Loop T=3 最深循环（KV 容量自动调整为 3.5M）');
+    } else {
+      cfg.infernix_loop_enabled = true;
+      cfg.infernix_loop_passes = 2;
+      if (!flags['kv-capacity']) cfg.infernix_kv_capacity = '4194304';
+      console.log('[loop] 已选择：开启 Loop T=2（KV 容量 4M）');
+    }
+  } finally {
+    rl.close();
+  }
+}
+
 async function cmdStart(flags) {
   const exampleCfg = readJsonIfExists(EXAMPLE_CFG_PATH);
   const localCfg = readJsonIfExists(LOCAL_CFG_PATH, {});
   const cfg = mergeConfig(exampleCfg, localCfg, flags);
+  await promptLoopChoiceIfNeeded(cfg, flags);
 
   const runtime = await acquireRuntime(cfg);
   try {
@@ -206,6 +256,7 @@ async function cmdStart(flags) {
   console.log(`GPU        : ${state.gpu_info}`);
   console.log(`Engine     : ${state.engine}`);
   console.log(`Model      : ${state.model_repo} (${state.model_file})`);
+  console.log(`Loop       : ${state.loop_enabled ? `开启 (${state.loop_repo} / ${state.loop_file}, T=${state.loop_passes})` : '关闭'}`);
   console.log(`Multimodal : ${state.multimodal ? `是 (${state.mmproj_file})` : '否'}`);
   console.log(`Context    : ${state.ctx_size}`);
   console.log(`API Base   : ${state.public_url}/v1`);
