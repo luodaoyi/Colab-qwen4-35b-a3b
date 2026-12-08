@@ -1056,6 +1056,213 @@ def read_prom_metrics():
     return {"gauges": gauges, "raw": raw_lines[:150]}
 
 
+def _prom_quantile(gauges, metric_base, q):
+    prefix = f"{metric_base}_bucket{{"
+    buckets = []
+    for k, v in gauges.items():
+        if not k.startswith(prefix):
+            continue
+        m = re.search(r'le="([^"]+)"', k)
+        if not m:
+            continue
+        le_raw = m.group(1)
+        le = float("inf") if le_raw == "+Inf" else float(le_raw)
+        buckets.append((le, float(v)))
+    if not buckets:
+        return None
+    buckets.sort(key=lambda x: x[0])
+    total = buckets[-1][1] or float(gauges.get(f"{metric_base}_count", 0))
+    if total <= 0:
+        return None
+    target = q * total
+    prev_le, prev_cnt = 0.0, 0.0
+    for le, cnt in buckets:
+        if cnt >= target:
+            if le == float("inf"):
+                return round(prev_le, 4)
+            if cnt <= prev_cnt:
+                return round(le, 4)
+            frac = (target - prev_cnt) / (cnt - prev_cnt)
+            return round(prev_le + frac * (le - prev_le), 4)
+        prev_le, prev_cnt = le, cnt
+    return round(prev_le, 4)
+
+
+def compute_prom_analytics(gauges):
+    def g(k, default=0.0):
+        return float(gauges.get(k, default) or 0.0)
+
+    def gi(k, default=0):
+        return int(round(g(k, default)))
+
+    model_info = {"model_name": "", "speculative_backend": "", "kv": ""}
+    for k in gauges:
+        if k.startswith("infernix_model_info{"):
+            for fld in ("model_name", "speculative_backend", "kv"):
+                m = re.search(rf'{fld}="([^"]*)"', k)
+                if m:
+                    model_info[fld] = m.group(1)
+            break
+
+    kv_used = gi("infernix_device_kv_used_pages")
+    kv_cap = gi("infernix_device_kv_capacity_pages")
+    kv_pct = round(kv_used / kv_cap * 100.0, 1) if kv_cap > 0 else 0.0
+
+    gb = 1024.0 ** 3
+    mb = 1024.0 ** 2
+    host_ctx_used = g("infernix_host_context_used_bytes")
+    host_ctx_cap = g("infernix_host_context_capacity_bytes")
+    prompt_tot = gi("infernix_prompt_tokens_total")
+    prompt_cached = gi("infernix_prompt_tokens_cached_total")
+    prefill_tot = gi("infernix_prefill_tokens_total")
+    decode_tot = gi("infernix_decode_tokens_total")
+    decode_rounds = gi("infernix_decode_rounds_total")
+
+    def lat_stats(base):
+        cnt = gi(f"{base}_count")
+        tot_s = g(f"{base}_sum")
+        avg_ms = round((tot_s / cnt) * 1000.0, 1) if cnt > 0 else None
+        p50 = _prom_quantile(gauges, base, 0.50)
+        p95 = _prom_quantile(gauges, base, 0.95)
+        p99 = _prom_quantile(gauges, base, 0.99)
+        return {
+            "count": cnt,
+            "avg_ms": avg_ms,
+            "p50_ms": round(p50 * 1000.0, 1) if p50 is not None else None,
+            "p95_ms": round(p95 * 1000.0, 1) if p95 is not None else None,
+            "p99_ms": round(p99 * 1000.0, 1) if p99 is not None else None,
+        }
+
+    prefill_execs = gi('infernix_executions_total{kind="prefill"}')
+    prefill_sec = g('infernix_execution_seconds_total{kind="prefill"}')
+    decode_execs = gi('infernix_executions_total{kind="decode"}')
+    decode_sec = g('infernix_execution_seconds_total{kind="decode"}')
+
+    spec_draft = gi("infernix_spec_decode_draft_tokens_total")
+    spec_acc = gi("infernix_spec_decode_accepted_tokens_total")
+
+    c_hit = gi('infernix_constraint_cache_total{result="hit"}')
+    c_built = gi('infernix_constraint_cache_total{result="built"}')
+    c_tot = c_hit + c_built + gi('infernix_constraint_cache_total{result="waited"}')
+
+    batches = []
+    tot_batch_rounds = 0
+    raw_batches = {}
+    for k, v in gauges.items():
+        m = re.match(r'^infernix_decode_batch_rounds_total\{batch="(\d+)"\}$', k)
+        if m:
+            b = int(m.group(1))
+            rnd = int(round(float(v)))
+            raw_batches[b] = rnd
+            tot_batch_rounds += rnd
+    for b in sorted(raw_batches):
+        rnd = raw_batches[b]
+        sec = g(f'infernix_decode_batch_seconds_total{{batch="{b}"}}')
+        mx = g(f'infernix_decode_batch_max_seconds{{batch="{b}"}}')
+        batches.append({
+            "batch": b,
+            "rounds": rnd,
+            "pct": round(rnd / tot_batch_rounds * 100.0, 1) if tot_batch_rounds > 0 else 0.0,
+            "avg_ms": round(sec / rnd * 1000.0, 2) if rnd > 0 else 0.0,
+            "max_ms": round(mx * 1000.0, 2),
+        })
+
+    return {
+        "model_info": model_info,
+        "kv": {
+            "kv_used_pages": kv_used,
+            "kv_capacity_pages": kv_cap,
+            "kv_used_pct": kv_pct,
+            "host_ctx_used_gib": round(host_ctx_used / gb, 2),
+            "host_ctx_cap_gib": round(host_ctx_cap / gb, 1),
+            "host_ctx_pct": round(host_ctx_used / host_ctx_cap * 100.0, 1) if host_ctx_cap > 0 else 0.0,
+            "host_ctx_write_gib": round(g("infernix_host_context_write_bytes_total") / gb, 2),
+            "host_ctx_restore_gib": round(g("infernix_host_context_restore_bytes_total") / gb, 2),
+            "prefix_blocks": gi("infernix_prefix_cache_blocks"),
+            "prefix_device_blocks": gi("infernix_prefix_cache_device_blocks"),
+            "prefix_evictable_blocks": gi("infernix_prefix_cache_evictable_blocks"),
+            "prefix_snapshots": gi("infernix_prefix_cache_snapshots"),
+            "prefix_snapshot_hits": gi("infernix_prefix_cache_snapshot_hits_total"),
+            "prefix_evicted_blocks": gi("infernix_prefix_cache_evicted_blocks_total"),
+            "root_selections": gi("infernix_root_selections_total"),
+            "prefix_selections": gi("infernix_prefix_selections_total"),
+            "prompt_tokens_total": prompt_tot,
+            "prompt_tokens_cached_total": prompt_cached,
+            "prefill_tokens_total": prefill_tot,
+            "global_cache_hit_pct": round(prompt_cached / prompt_tot * 100.0, 1) if prompt_tot > 0 else 0.0,
+            "generation_tokens_total": gi("infernix_generation_tokens_total"),
+            "decode_tokens_total": decode_tot,
+            "decode_rounds_total": decode_rounds,
+            "tokens_per_decode_round": round(decode_tot / decode_rounds, 2) if decode_rounds > 0 else 0.0,
+        },
+        "pipeline": {
+            "running": gi("infernix_requests_running"),
+            "waiting": gi("infernix_requests_waiting"),
+            "paused": gi("infernix_requests_paused"),
+            "prefilling": gi("infernix_requests_prefilling"),
+            "decode_ready": gi("infernix_requests_decode_ready"),
+            "replaying": gi("infernix_requests_replaying"),
+            "materializing": gi("infernix_requests_materializing"),
+            "state_used_slots": gi("infernix_device_state_used_slots"),
+            "state_cap_slots": gi("infernix_device_state_capacity_slots"),
+            "max_concurrency": gi("infernix_max_concurrency"),
+            "max_context_tokens": gi("infernix_max_context_tokens"),
+            "completed": gi('infernix_requests_total{outcome="completed"}'),
+            "cancelled": gi('infernix_requests_total{outcome="cancelled"}'),
+            "failed": gi('infernix_requests_total{outcome="failed"}'),
+            "rejected": gi('infernix_requests_total{outcome="rejected"}'),
+            "response_failures": gi("infernix_response_failures_total"),
+            "preemptions": gi("infernix_preemptions_total"),
+            "no_progress_recoveries": gi("infernix_no_progress_recoveries_total"),
+            "device_mem_recoveries": gi("infernix_device_memory_recoveries_total"),
+        },
+        "latency": {
+            "ttft": lat_stats("infernix_time_to_first_token_seconds"),
+            "duration": lat_stats("infernix_request_duration_seconds"),
+            "queue": lat_stats("infernix_request_queue_seconds"),
+            "pause": lat_stats("infernix_output_pause_max_seconds"),
+        },
+        "spec": {
+            "draft_window": gi("infernix_spec_decode_draft_window"),
+            "rounds": gi("infernix_spec_decode_rounds_total"),
+            "draft_tokens": spec_draft,
+            "accepted_tokens": spec_acc,
+            "accept_pct": round(spec_acc / spec_draft * 100.0, 1) if spec_draft > 0 else 0.0,
+            "fallback_steps": gi("infernix_spec_decode_fallback_steps_total"),
+        },
+        "kernels": {
+            "prefill_execs": prefill_execs,
+            "prefill_sec": round(prefill_sec, 2),
+            "prefill_avg_ms": round(prefill_sec / prefill_execs * 1000.0, 2) if prefill_execs > 0 else 0.0,
+            "prefill_max_ms": round(g('infernix_execution_max_seconds{kind="prefill"}') * 1000.0, 2),
+            "prefill_eff_tps": round(prefill_tot / prefill_sec, 1) if prefill_sec > 0 else 0.0,
+            "decode_execs": decode_execs,
+            "decode_sec": round(decode_sec, 2),
+            "decode_avg_ms": round(decode_sec / decode_execs * 1000.0, 2) if decode_execs > 0 else 0.0,
+            "decode_max_ms": round(g('infernix_execution_max_seconds{kind="decode"}') * 1000.0, 2),
+            "decode_eff_tps": round(decode_tot / decode_sec, 1) if decode_sec > 0 else 0.0,
+            "host_submit_sec": round(g('infernix_host_work_seconds_total{phase="program_submit"}'), 2),
+            "host_boundary_ms": round(g('infernix_host_work_seconds_total{phase="engine_boundary"}') * 1000.0, 1),
+            "host_commit_ms": round(g('infernix_host_work_seconds_total{phase="engine_commit_output"}') * 1000.0, 1),
+            "host_maint_ms": round(g('infernix_host_work_seconds_total{phase="engine_maintenance"}') * 1000.0, 1),
+            "device_wait_ms": round(g("infernix_device_wait_seconds_total") * 1000.0, 1),
+        },
+        "batches": batches,
+        "constraint": {
+            "terminated": gi('infernix_constraint_requests_total{outcome="terminated"}'),
+            "interrupted": gi('infernix_constraint_requests_total{outcome="complete_interrupted"}') + gi('infernix_constraint_requests_total{outcome="incomplete_interrupted"}'),
+            "cache_hit": c_hit,
+            "cache_built": c_built,
+            "cache_hit_pct": round(c_hit / c_tot * 100.0, 1) if c_tot > 0 else 0.0,
+            "mask_positions": gi("infernix_constraint_mask_positions_total"),
+            "mask_upload_mib": round(g("infernix_constraint_mask_upload_bytes_total") / mb, 1),
+            "compile_ms": round(g("infernix_constraint_compile_seconds_total") * 1000.0, 1),
+            "mask_ms": round(g("infernix_constraint_mask_seconds_total") * 1000.0, 1),
+            "prepare_ms": round(g("infernix_constraint_prepare_seconds_total") * 1000.0, 1),
+        },
+    }
+
+
 def collect_snapshot():
     lines = []
     if SERVER_LOG_PATH.exists():
@@ -1180,6 +1387,7 @@ def collect_snapshot():
         "host": read_host_info(),
         "engine": engine_meta,
         "prom_metrics": prom,
+        "analytics": compute_prom_analytics(prom["gauges"]),
         "uptime_sec": uptime_sec,
         "summary": {
             "total_requests": len(recent_requests),
@@ -1237,7 +1445,18 @@ PANEL_HTML = """<!doctype html>
   .btn:hover { border-color:var(--acc); }
   .btn-pri { background:#0284c7; border-color:#0284c7; color:#fff; }
   .grid4 { display:grid; grid-template-columns:repeat(auto-fit,minmax(270px,1fr)); gap:12px; margin-bottom:12px; }
+  .grid3 { display:grid; grid-template-columns:repeat(auto-fit,minmax(360px,1fr)); gap:12px; margin-bottom:12px; }
   .grid2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(420px,1fr)); gap:12px; margin-bottom:12px; }
+  .kv-row { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:5px 0; border-bottom:1px solid var(--bd); font-size:12px; }
+  .kv-row:last-child { border-bottom:none; }
+  .kv-row .k { color:var(--mut); }
+  .kv-row .v { font-weight:600; text-align:right; }
+  .pill-row { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+  .pill { font-size:11px; padding:3px 8px; border-radius:999px; background:var(--card2); border:1px solid var(--bd); color:var(--mut); }
+  .pill b { color:var(--tx); }
+  .batch-row { display:grid; grid-template-columns:34px 1fr 125px; align-items:center; gap:8px; margin:6px 0; font-size:11.5px; }
+  .batch-bar { height:8px; background:var(--bar-bg); border-radius:4px; overflow:hidden; }
+  .batch-bar > div { height:100%; background:linear-gradient(90deg,var(--acc),var(--purp)); border-radius:4px; transition:width .3s; }
   .card { background:var(--card); border:1px solid var(--bd); border-radius:12px; padding:14px 16px; }
   .lbl { color:var(--mut); font-size:12px; margin-bottom:5px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
   .val { font-size:22px; font-weight:700; letter-spacing:-0.3px; }
@@ -1286,6 +1505,7 @@ PANEL_HTML = """<!doctype html>
       <span>Colab LLM 实时推理监控台</span>
       <span id="mAlias" class="badge">Qwen4-35B-A3B</span>
       <span id="mEngine" class="badge badge-purp">infernix</span>
+      <span id="mSpecBadge" class="badge">KV --</span>
       <span id="mConc" class="badge badge-ok">0 / 8 并发</span>
       <span id="mUptime" class="badge">Uptime --</span>
       <span id="streamStat" class="badge">连接中...</span>
@@ -1318,13 +1538,14 @@ PANEL_HTML = """<!doctype html>
       <div id="gpuSub" class="sub">--</div>
     </div>
     <div class="card">
-      <div class="lbl"><span>最新 Decode 速度</span><span id="peakTag" class="ok">--</span></div>
+      <div class="lbl"><span>最新 Decode &amp; 引擎吞吐</span><span id="peakTag" class="ok">--</span></div>
       <div id="lastSpeed" class="val ok">--</div>
       <div id="lastSub" class="sub">--</div>
     </div>
     <div class="card">
-      <div class="lbl"><span>上下文池 &amp; Prefix Cache</span><span id="cacheAvgTag" class="acc">--</span></div>
+      <div class="lbl"><span>KV Cache &amp; Prefix 缓存池</span><span id="cacheAvgTag" class="acc">--</span></div>
       <div id="ctxInfo" class="val">--</div>
+      <div class="bar"><div id="kvBar" style="width:0%"></div></div>
       <div id="ctxSub" class="sub">--</div>
     </div>
     <div class="card">
@@ -1336,13 +1557,14 @@ PANEL_HTML = """<!doctype html>
   </div>
 
   <div class="strip">
-    <div class="mini"><div class="k">累计完成请求</div><div id="sReqs" class="v">--</div></div>
-    <div class="mini"><div class="k">平均 Decode 速度</div><div id="sAvgDec" class="v ok">--</div></div>
-    <div class="mini"><div class="k">平均首字 TTFT</div><div id="sAvgTtft" class="v acc">--</div></div>
-    <div class="mini"><div class="k">平均 DFlash2 接受率</div><div id="sAvgDf" class="v">--</div></div>
-    <div class="mini"><div class="k">累计输入 Tokens</div><div id="sTotIn" class="v">--</div></div>
+    <div class="mini"><div class="k">累计请求 (成/消/败)</div><div id="sReqs" class="v">--</div></div>
+    <div class="mini"><div class="k">全局 Cache 命中率</div><div id="sCacheHit" class="v acc">--</div></div>
+    <div class="mini"><div class="k">引擎均 Decode / 步产</div><div id="sAvgDec" class="v ok">--</div></div>
+    <div class="mini"><div class="k">TTFT 均值 / P95</div><div id="sAvgTtft" class="v acc">--</div></div>
+    <div class="mini"><div class="k">端到端耗时 P50 / P95</div><div id="sDurPct" class="v">--</div></div>
+    <div class="mini"><div class="k">DFlash2 全局接受率</div><div id="sAvgDf" class="v">--</div></div>
+    <div class="mini"><div class="k">累计输入 / 实算 Prefill</div><div id="sTotIn" class="v">--</div></div>
     <div class="mini"><div class="k">累计生成 Tokens</div><div id="sTotOut" class="v ok">--</div></div>
-    <div class="mini"><div class="k">投机窗口 / 约束命中</div><div id="sSpec" class="v">--</div></div>
   </div>
 
   <div class="grid2">
@@ -1353,6 +1575,25 @@ PANEL_HTML = """<!doctype html>
     <div class="card">
       <div class="lbl"><span>GPU 功耗 (W) &amp; 主机调度占用 (%)</span><span id="pwrPeak" class="warn">--</span></div>
       <svg id="pwrChart" viewBox="0 0 640 140" style="width:100%;height:140px;display:block;"></svg>
+    </div>
+  </div>
+
+  <div class="grid3">
+    <div class="card">
+      <div class="lbl"><span>延迟分位与管道状态</span><span id="pipeHealth" class="ok">--</span></div>
+      <table>
+        <thead><tr><th>指标</th><th>均值</th><th>P50</th><th>P95</th><th>P99</th></tr></thead>
+        <tbody id="latBody"></tbody>
+      </table>
+      <div id="pipePills" class="pill-row"></div>
+    </div>
+    <div class="card">
+      <div class="lbl"><span>并发 Batch 效率分布</span><span id="batchTot" class="acc">--</span></div>
+      <div id="batchBox" class="sub" style="margin-top:2px;">--</div>
+    </div>
+    <div class="card">
+      <div class="lbl"><span>引擎内核、投机解码与约束缓存</span><span id="specTag" class="acc">--</span></div>
+      <div id="kernelBox"></div>
     </div>
   </div>
 
@@ -1564,6 +1805,9 @@ function applySnapshot(d) {
 
   $("mAlias").textContent = d.engine?.model_alias || "Qwen4-35B-A3B";
   $("mEngine").textContent = d.engine?.engine || "infernix";
+  const an = d.analytics || {};
+  const mi = an.model_info || {};
+  $("mSpecBadge").textContent = (mi.kv ? "KV " + mi.kv : "KV --") + (mi.speculative_backend ? " · " + mi.speculative_backend : "");
   const running = g.infernix_requests_running ?? (d.active_requests?.length || 0);
   const maxConc = g.infernix_max_concurrency ?? 8;
   $("mConc").textContent = running + " / " + maxConc + " 并发";
@@ -1579,16 +1823,29 @@ function applySnapshot(d) {
 
   const reqs = d.recent_requests || [];
   const sm = d.summary || {};
+  const kv = an.kv || {};
+  const kn = an.kernels || {};
+  const sp = an.spec || {};
+  const pp = an.pipeline || {};
+  const lt = an.latency || {};
+  const cs = an.constraint || {};
   $("peakTag").textContent = "峰值 " + (sm.peak_decode_tps || 0) + " tok/s";
   if (reqs.length > 0) {
     const latest = reqs[0];
     $("lastSpeed").textContent = latest.decode || "--";
-    $("lastSub").textContent = "TTFT " + (latest.ttft || "-") + " · Prefill " + (latest.prefill || "-") + " · DFlash2 " + (latest.dflash2 || "-");
+    $("lastSub").textContent = "TTFT " + (latest.ttft || "-") + " · Prefill " + (latest.prefill || "-") + " | 引擎均 Decode " + (kn.decode_eff_tps || 0) + " · Prefill " + (kn.prefill_eff_tps || 0) + " tok/s";
+  } else {
+    $("lastSub").textContent = "引擎均 Decode " + (kn.decode_eff_tps || 0) + " · Prefill " + (kn.prefill_eff_tps || 0) + " tok/s";
   }
 
-  $("cacheAvgTag").textContent = "均 Cache " + (sm.avg_cache_pct || 0) + "%";
-  $("ctxInfo").textContent = d.engine?.ctx_capacity ? d.engine.ctx_capacity.split(" ")[0] + " tok" : "1,049,088 tok";
-  $("ctxSub").textContent = (d.engine?.vram_detail || "") + (d.engine?.prefix_cache ? " · " + d.engine.prefix_cache : "");
+  $("cacheAvgTag").textContent = "全局 Cache " + (kv.global_cache_hit_pct ?? sm.avg_cache_pct ?? 0) + "%";
+  if (kv.kv_capacity_pages) {
+    $("ctxInfo").textContent = kv.kv_used_pages.toLocaleString() + " / " + kv.kv_capacity_pages.toLocaleString() + " pages (" + kv.kv_used_pct + "%)";
+    $("kvBar").style.width = kv.kv_used_pct + "%";
+  } else {
+    $("ctxInfo").textContent = d.engine?.ctx_capacity ? d.engine.ctx_capacity.split(" ")[0] + " tok" : "1,049,088 tok";
+  }
+  $("ctxSub").textContent = "RAM Context " + (kv.host_ctx_used_gib ?? 0) + " / " + (kv.host_ctx_cap_gib ?? 0) + " GiB (" + (kv.host_ctx_pct ?? 0) + "%) · Blocks " + (kv.prefix_blocks ?? 0) + " · 快照 " + (kv.prefix_snapshots ?? 0);
 
   if (d.host) {
     const rpct = ((d.host.used_gib / d.host.total_gib) * 100).toFixed(1);
@@ -1606,15 +1863,55 @@ function applySnapshot(d) {
     $("activeBar").classList.add("hide");
   }
 
-  $("sReqs").textContent = sm.total_requests ?? 0;
-  $("sAvgDec").textContent = (sm.avg_decode_tps || 0) + " tok/s";
-  $("sAvgTtft").textContent = (sm.avg_ttft_ms || 0) + " ms";
-  $("sAvgDf").textContent = (sm.avg_dflash_pct || 0) + "%";
-  $("sTotIn").textContent = (sm.total_prompt_tokens || 0).toLocaleString();
-  $("sTotOut").textContent = (sm.total_output_tokens || 0).toLocaleString();
-  const cHit = g['infernix_constraint_cache_total{result="hit"}'] ?? 0;
-  const cWin = g.infernix_spec_decode_draft_window ?? 7;
-  $("sSpec").textContent = "Win=" + cWin + " / Hit=" + cHit;
+  const fmtMs = (v) => (v == null ? "--" : v + "ms");
+  const comp = pp.completed ?? sm.total_requests ?? 0;
+  $("sReqs").textContent = comp + " / " + (pp.cancelled ?? 0) + " / " + ((pp.failed ?? 0) + (pp.rejected ?? 0));
+  $("sCacheHit").textContent = (kv.global_cache_hit_pct ?? sm.avg_cache_pct ?? 0) + "% (" + ((kv.prompt_tokens_cached_total || 0).toLocaleString()) + ")";
+  $("sAvgDec").textContent = (kn.decode_eff_tps || sm.avg_decode_tps || 0) + " / " + (kv.tokens_per_decode_round || 0);
+  $("sAvgTtft").textContent = fmtMs(lt.ttft?.avg_ms ?? sm.avg_ttft_ms) + " / " + fmtMs(lt.ttft?.p95_ms);
+  $("sDurPct").textContent = fmtMs(lt.duration?.p50_ms) + " / " + fmtMs(lt.duration?.p95_ms);
+  $("sAvgDf").textContent = (sp.accept_pct ?? sm.avg_dflash_pct ?? 0) + "% (" + (sp.accepted_tokens ?? 0) + "/" + (sp.draft_tokens ?? 0) + ")";
+  $("sTotIn").textContent = (kv.prompt_tokens_total ?? sm.total_prompt_tokens ?? 0).toLocaleString() + " / " + (kv.prefill_tokens_total ?? 0).toLocaleString();
+  $("sTotOut").textContent = (kv.generation_tokens_total ?? sm.total_output_tokens ?? 0).toLocaleString();
+
+  const latRows = [
+    ["TTFT 首字", lt.ttft],
+    ["端到端耗时", lt.duration],
+    ["队列等待", lt.queue],
+    ["最大输出卡顿", lt.pause],
+  ];
+  $("latBody").innerHTML = latRows.map(([label, s]) => (
+    "<tr><td>" + label + "</td><td>" + fmtMs(s?.avg_ms) + "</td><td>" + fmtMs(s?.p50_ms) + "</td><td class='warn'>" + fmtMs(s?.p95_ms) + "</td><td>" + fmtMs(s?.p99_ms) + "</td></tr>"
+  )).join("");
+  const recTot = (pp.preemptions ?? 0) + (pp.no_progress_recoveries ?? 0) + (pp.device_mem_recoveries ?? 0);
+  $("pipeHealth").textContent = recTot === 0 && (pp.response_failures ?? 0) <= 1 ? "健康" : "异常 " + recTot;
+  $("pipePills").innerHTML = [
+    ["Running", pp.running ?? 0],
+    ["Waiting", pp.waiting ?? 0],
+    ["Prefill", pp.prefilling ?? 0],
+    ["DecodeReady", pp.decode_ready ?? 0],
+    ["Paused", pp.paused ?? 0],
+    ["Slots", (pp.state_used_slots ?? 0) + "/" + (pp.state_cap_slots ?? 8)],
+    ["Preempt", pp.preemptions ?? 0],
+    ["Recover", (pp.no_progress_recoveries ?? 0) + "/" + (pp.device_mem_recoveries ?? 0)],
+  ].map(([k, v]) => "<span class='pill'>" + k + ": <b>" + v + "</b></span>").join("");
+
+  const batches = an.batches || [];
+  const sumBatch = batches.reduce((acc, b) => acc + b.rounds, 0);
+  $("batchTot").textContent = "总计 " + sumBatch.toLocaleString() + " 步";
+  $("batchBox").innerHTML = batches.length ? batches.map(b => (
+    "<div class='batch-row'><span>B" + b.batch + "</span><div class='batch-bar'><div style='width:" + Math.max(2, b.pct) + "%'></div></div><span style='text-align:right;'>" + b.pct + "% · " + b.avg_ms + "ms (max " + b.max_ms + ")</span></div>"
+  )).join("") : "暂无 Batch 数据";
+
+  $("specTag").textContent = "Win=" + (sp.draft_window ?? 7) + " · Hit=" + (cs.cache_hit_pct ?? 0) + "%";
+  $("kernelBox").innerHTML = [
+    ["Prefill 内核", (kn.prefill_execs ?? 0) + " 次 · 均 " + (kn.prefill_avg_ms ?? 0) + "ms · 峰值 " + (kn.prefill_max_ms ?? 0) + "ms · " + (kn.prefill_eff_tps ?? 0) + " tok/s"],
+    ["Decode 内核", (kn.decode_execs ?? 0) + " 次 · 均 " + (kn.decode_avg_ms ?? 0) + "ms · 峰值 " + (kn.decode_max_ms ?? 0) + "ms · " + (kn.decode_eff_tps ?? 0) + " tok/s"],
+    ["DFlash2 投机", (sp.rounds ?? 0) + " 轮 · 接受 " + (sp.accept_pct ?? 0) + "% · Fallback " + (sp.fallback_steps ?? 0) + " 步"],
+    ["Host Context I/O", "写 " + (kv.host_ctx_write_gib ?? 0) + " GiB · 恢复 " + (kv.host_ctx_restore_gib ?? 0) + " GiB · 命中 " + (kv.prefix_snapshot_hits ?? 0) + " 次"],
+    ["约束解码 / 工具", "命中 " + (cs.cache_hit ?? 0) + "/" + ((cs.cache_hit ?? 0) + (cs.cache_built ?? 0)) + " (" + (cs.cache_hit_pct ?? 0) + "%) · 中断 " + (cs.interrupted ?? 0) + " · Mask " + (cs.mask_upload_mib ?? 0) + " MiB"],
+    ["宿主机调度开销", "submit " + (kn.host_submit_sec ?? 0) + "s · boundary " + (kn.host_boundary_ms ?? 0) + "ms · wait " + (kn.device_wait_ms ?? 0) + "ms"],
+  ].map(([k, v]) => "<div class='kv-row'><span class='k'>" + k + "</span><span class='v'>" + v + "</span></div>").join("");
 
   const tpPeak = drawLineChart("tpChart", d.throughput_series, "decode_tps", "#38bdf8", 100, "tok/s");
   $("tpPeak").textContent = "窗口峰值 " + tpPeak.toFixed(1) + " tok/s";
