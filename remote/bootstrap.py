@@ -556,6 +556,7 @@ def start_infernix_server(cfg: dict[str, Any], files: list[dict[str, Any]], back
     help_text = (help_res.stdout or "") + "\n" + (help_res.stderr or "")
 
     max_ctx = str(cfg.get("infernix_max_context", "auto"))
+    kv_cap = str(cfg.get("infernix_kv_capacity", "4194304"))
     max_conc = max(1, min(8, int(cfg.get("infernix_max_concurrency", 8))))
     kv_dtype = str(cfg.get("infernix_kv_dtype", "int8"))
     spec_mode = str(cfg.get("infernix_spec", "dflash2"))
@@ -576,6 +577,8 @@ def start_infernix_server(cfg: dict[str, Any], files: list[dict[str, Any]], back
         cmd.extend(["--ngram-residency", ngram_residency])
     if "--max-context" in help_text:
         cmd.extend(["--max-context", max_ctx])
+    if "--kv-capacity" in help_text and kv_cap:
+        cmd.extend(["--kv-capacity", kv_cap])
     if "--max-concurrency" in help_text:
         cmd.extend(["--max-concurrency", str(max_conc)])
     if "--kv-dtype" in help_text:
@@ -592,7 +595,7 @@ def start_infernix_server(cfg: dict[str, Any], files: list[dict[str, Any]], back
     env = os.environ.copy()
     env["LD_LIBRARY_PATH"] = f"{cuda_root / 'lib64'}:{env.get('LD_LIBRARY_PATH', '')}"
 
-    log(f"Starting infernix-serve (kv={kv_dtype}, spec={spec_mode}, ctx={max_ctx}, conc={max_conc}, vision={use_vision})...")
+    log(f"Starting infernix-serve (kv={kv_dtype}, kv_cap={kv_cap}, spec={spec_mode}, ctx={max_ctx}, conc={max_conc}, vision={use_vision})...")
     log_f = open(SERVER_LOG, "w", encoding="utf-8")
     proc = subprocess.Popen(
         cmd,

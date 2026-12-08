@@ -91,6 +91,7 @@ test('bootstrap.py configures infernix, CUDA 13.4+, parallel=1, auth, /metrics b
   assert.match(bootPy, /def ensure_cuda_13_4_plus/);
   assert.match(bootPy, /def start_infernix_server/);
   assert.match(bootPy, /"--max-concurrency"/);
+  assert.match(bootPy, /"--kv-capacity"/);
   assert.match(bootPy, /CMAKE_CUDA_ARCHITECTURES=120a/);
   assert.match(bootPy, /COLAB_PROXY_API_KEY/);
   assert.match(bootPy, /COLAB_PROXY_ENGINE/);

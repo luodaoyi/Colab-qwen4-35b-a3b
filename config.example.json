@@ -7,6 +7,7 @@
   "infernix_spec": "dflash2",
   "infernix_ngram_residency": "ram",
   "infernix_max_context": "auto",
+  "infernix_kv_capacity": "4194304",
   "infernix_max_concurrency": 8,
   "infernix_vision": true,
   "quant": "Q6_K",
