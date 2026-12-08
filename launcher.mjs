@@ -201,7 +201,7 @@ async function promptLoopChoiceIfNeeded(cfg, flags) {
     console.log('\n[loop] 是否开启 Loop 隐空间循环深度外挂 (sliderforthewin/Looped-Qwen4-35B-A3B v2.2)?');
     console.log('  [0] 关闭 Loop（标准模式，6M KV，最高吞吐）');
     console.log('  [2] 开启 Loop T=2（推荐：平衡深度与速度，4M KV，~540 tok/s）');
-    console.log('  [3] 开启 Loop T=3（最深循环：最强编码/推理深度，3.5M KV）');
+    console.log('  [3] 开启 Loop T=3（最深循环：最强编码/推理深度，3.25M KV）');
     const ans = (await rl.question('请选择 [0/2/3] (默认 2): ')).trim();
     if (ans === '0' || ans.toLowerCase() === 'n' || ans.toLowerCase() === 'no') {
       cfg.infernix_loop_enabled = false;
@@ -210,8 +210,8 @@ async function promptLoopChoiceIfNeeded(cfg, flags) {
     } else if (ans === '3') {
       cfg.infernix_loop_enabled = true;
       cfg.infernix_loop_passes = 3;
-      if (!flags['kv-capacity']) cfg.infernix_kv_capacity = '3670016';
-      console.log('[loop] 已选择：开启 Loop T=3 最深循环（KV 容量自动调整为 3.5M）');
+      if (!flags['kv-capacity']) cfg.infernix_kv_capacity = '3407872';
+      console.log('[loop] 已选择：开启 Loop T=3 最深循环（KV 容量自动调整为 3.25M）');
     } else {
       cfg.infernix_loop_enabled = true;
       cfg.infernix_loop_passes = 2;

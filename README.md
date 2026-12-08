@@ -10,13 +10,16 @@
 ## 核心特性
 
 - **三引擎自动识别**（`engine: "auto"`）：
-  - 含 `.infernix` / `.ninfer` → **Infernix**（自动检测并安装 CUDA 13.4+ Toolkit，编译 `sm_120a` Release，开启 `DFlash2` 投机解码、`Prefix Cache`、`INT8 KV`、`1M` 上下文与最高 `8` 路并发）。
+  - 含 `.infernix` / `.ninfer` → **Infernix**（自动检测并安装 CUDA 13.4+ Toolkit，编译 `sm_120a` Release，开启 `DFlash2` 投机解码、`Prefix Cache`、`INT8 KV`、`1M` 上下文与最高 `8` 路并发，并原生支持 **Loop 隐空间循环深度外挂**）。
   - 含 `.gguf` → **llama.cpp**（自动匹配 CUDA 版本预编译包，自动拉取主权重与 `mmproj` 视觉编码器）。
   - 其他权重 → **vLLM**（直接托管原始 / FP8 / AWQ 权重）。
-- **内置轻量安全反代**：
+- **原生 Loop 隐空间循环深度外挂（`Looped-Qwen4-35B-A3B v2.2`）**：
+  - 启动时交互式提醒选择是否开启 Loop（关闭 / `T=2` 推荐 / `T=3` 最深循环），自动下载 `ckpt_best.safetensors` + `ckpt_best.json`（仅占 `49 MiB` 显存）并按档位安全匹配 KV 容量，兼容 `DFlash2` 投机解码。
+- **内置轻量安全反代 & 实时监控面板**：
   - 统一 `Authorization: Bearer <api_key>` 与 `x-api-key` 鉴权，自动屏蔽 `/metrics`（返回 `403`）。
   - 支持自定义简洁 **`model_alias`**（默认对外暴露 `Qwen4-35B-A3B`，自动双向映射后端真实模型名）。
   - **强制开启思考模式（Think）**：兼容 OpenAI Chat、OpenAI Responses、Anthropic Messages 三种协议，未传或传 `off`/`none` 时自动兜底为 `low`，其他等级自动映射。
+  - **Loop 状态条 + 右下角浮动 Tips 窗口**：面板实时展示是否加载 Loop、加载的外挂文件与循环深度，并在右下角提供不触发布局抖动、可折叠的浮动 Tips 窗口（实时推理状态 + 最近 30 条推理历史记录）。
 - **双使用模式**：既可直接在 Google Colab 网页运行 `colab_llm_launcher.ipynb`，也可在本机通过零依赖 Node.js CLI 一键抢卡、部署、对话、识图与释放实例。
 
 ---
@@ -96,12 +99,54 @@ node launcher.mjs start --repo owner/gated-model-repo --hf-token hf_xxx
 | `--alias <name>` | 对外暴露的模型名 | `Qwen4-35B-A3B` |
 | `--engine <name>` | 强制指定引擎 (`auto` / `infernix` / `llama.cpp` / `vllm`) | `auto` |
 | `--concurrency <n>` | Infernix 并发数（1–8） | `8` |
+| `--kv-capacity <n>` | Infernix 显存共享 KV 总容量（tokens） | `4194304`（按 Loop 档位自动适配） |
+| `--loop <mode>` | Loop 外挂开关（`ask` / `on` / `off`） | `ask`（交互式启动时询问） |
+| `--loop-passes <n>` | Loop 核心层循环深度（`1–8`，`v2.2` 训练上限 `3`） | `2` |
+| `--loop-repo <id>` | Loop 外挂 Hugging Face 仓库 | `sliderforthewin/Looped-Qwen4-35B-A3B` |
+| `--loop-file <name>` | Loop 外挂权重文件名（自动拉取同名 `.json`） | `ckpt_best.safetensors` |
+| `--loop-prompt-split` | Prefill 阶段核心层只跑 1 遍以加速长输入（可选） | `false` |
 | `--quant <str>` | GGUF 量化文件名关键词 | `Q6_K` |
 | `--ctx <n>` | 上下文长度（llama.cpp / vLLM） | `1048576` |
 | `--kv <type>` | llama.cpp KV Cache 量化 (`q8_0` / `q4_0` / `f16`) | `q8_0` |
 | `--wait-min <n>` | 排队抢卡最大等待分钟数 | `120` |
 | `--api-key <key>` | 固定 Bearer / x-api-key 鉴权密钥 | 配置文件或随机生成 |
 | `--cf-token` / `--cf-url` | 覆盖 Cloudflare Tunnel Token 与公网域名 | 读取配置 |
+
+---
+
+## Loop 隐空间循环深度外挂（Looped-Qwen4-35B-A3B v2.2）
+
+本启动器原生集成了 Jason Titus 的 **Looped-Qwen4-35B-A3B (`v2.2`)** 隐空间循环深度外挂（`sliderforthewin/Looped-Qwen4-35B-A3B`），通过 Infernix 原生 `--loop-adapter` 在运行时加载（不修改底座权重，仅额外占用 **`49 MiB`** 显存），让模型 40 层中的核心中间层（**Layers 12–27**）在每个 token 生成时循环执行 $T$ 遍，显著增强复杂编码、数学与多步 Agent 推理深度，同时完整兼容 **Heretic 去审查底座**与 **`DFlash2` 投机解码**。
+
+### 1. 启动方式（交互式询问 / 命令行直开）
+
+默认配置 `"infernix_loop_enabled": "ask"`，运行 `node launcher.mjs start` 时会自动提示选择：
+- **`[0]` 关闭 Loop**：标准直通模式（`T=1`），自动配 `6M` KV 容量，追求极限速度。
+- **`[2]` 开启 Loop `T=2`（推荐）**：平衡推理深度与速度（56 层访问），自动配 `4M` KV 容量。
+- **`[3]` 开启 Loop `T=3`（最深循环）**：达到 `v2.2` 训练上限（72 层访问），最强编码/推理深度，自动配 `3.25M` KV 容量防止 OOM。
+
+也可以通过命令行或 `config.local.json` 直接跳过交互：
+
+```powershell
+# 开启 Loop T=2（默认推荐，4M KV）
+node launcher.mjs start --loop on --loop-passes 2 --kv-capacity 4194304
+
+# 开启 Loop T=3 最深循环（3.25M KV，预留 ~5.7 GiB 显存余量）
+node launcher.mjs start --loop on --loop-passes 3 --kv-capacity 3407872
+
+# 关闭 Loop（标准 6M KV 满速模式）
+node launcher.mjs start --loop off --kv-capacity 6291456
+```
+
+### 2. Colab G4 (96GB) 各档位实测对比
+
+| 档位 | 层访问数 / token | 推荐 `--kv-capacity` | 实测显存占用（95.6 GiB 总） | 实测 Decode 速度 | 适用场景 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **关闭 (`T=1`)** | 40 层 | `6,291,456` (`6M`) | `90.7 GiB`（余 `4.9 GiB`） | **`244 ~ 560+ tok/s`**（103K Prefill `26.2k tok/s`） | 极致速度、大并发超长上下文 |
+| **Loop `T=2`（推荐）** | 56 层 | `4,194,304` (`4M`) | `86.8 GiB`（余 `8.8 GiB`） | **`~540 tok/s`**（`dflash2` 接受率 `67.9%`） | 日常主力编码 & Agent，兼顾深度与极速 |
+| **Loop `T=3`（最深）** | 72 层 | `3,407,872` (`3.25M`) | `89.9 GiB`（余 `5.7 GiB`） | **`~207 tok/s`**（`dflash2` 接受率 `71.5%`） | 复杂算法、重构与高难度长程推理 |
+
+> **监控后台可见性**：开启后，Web 监控面板顶部会显示 `Loop T=2/3` 紫色状态徽章与常驻 `Loop 状态条`（展示外挂名、文件名、循环层区间、显存占用与运行状态），右下角固定浮动 **Tips 窗口**可折叠查看实时推理进度与最近 30 条推理历史。
 
 ---
 
