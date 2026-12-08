@@ -97,6 +97,8 @@ test('bootstrap.py configures infernix, CUDA 13.4+, parallel=1, auth, /metrics b
   assert.match(bootPy, /COLAB_PROXY_MODEL_ALIAS/);
   assert.match(bootPy, /def rewrite_response_json/);
   assert.match(bootPy, /def collect_snapshot/);
+  assert.match(bootPy, /def read_prom_metrics/);
+  assert.match(bootPy, /def read_host_info/);
   assert.match(bootPy, /\/api\/panel\/login/);
   assert.match(bootPy, /\/api\/panel\/snapshot/);
   assert.match(bootPy, /"off":\s*"low"/);
