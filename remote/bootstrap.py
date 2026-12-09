@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import secrets
 import shutil
@@ -833,11 +834,15 @@ import hmac
 import http.client
 import json
 import os
+import posixpath
 import re
+import secrets
 import shutil
 import subprocess
 import sys
+import threading
 import time
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -848,6 +853,8 @@ API_KEY = os.environ.get("COLAB_PROXY_API_KEY", "")
 BACKEND_ENGINE = os.environ.get("COLAB_PROXY_ENGINE", "llama.cpp")
 MODEL_ALIAS = os.environ.get("COLAB_PROXY_MODEL_ALIAS", "").strip()
 BACKEND_MODEL = os.environ.get("COLAB_PROXY_BACKEND_MODEL", "").strip()
+ENDPOINT_KEYS_PATH = Path(os.environ.get("COLAB_PROXY_ENDPOINT_KEYS_PATH", "/content/endpoint_keys.json"))
+ENDPOINT_KEYS_SEED_RAW = os.environ.get("COLAB_PROXY_ENDPOINT_KEYS_SEED", "")
 SERVER_LOG_PATH = Path("/tmp/llm_server.log")
 SESSION_COOKIE_NAME = "colab_panel_auth"
 SESSION_TOKEN = (
@@ -855,6 +862,175 @@ SESSION_TOKEN = (
     if API_KEY
     else ""
 )
+
+
+def _utc_now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _same_secret(a, b):
+    return bool(a) and bool(b) and hmac.compare_digest(str(a), str(b))
+
+
+class EndpointKeyStore:
+    """Thread-safe store for Endpoint API keys, isolated from Panel Admin Key."""
+
+    def __init__(self, file_path, seed_raw="", admin_key=""):
+        self._path = Path(file_path)
+        self._admin_key = str(admin_key or "")
+        self._lock = threading.Lock()
+        self._last_flush = 0.0
+        self._dirty = False
+        self._keys = []
+        self._load_initial(seed_raw)
+
+    def _normalize_entry(self, raw):
+        if not isinstance(raw, dict):
+            return None
+        key_val = str(raw.get("key") or "").strip()
+        if not key_val or _same_secret(key_val, self._admin_key):
+            return None
+        kid = str(raw.get("id") or "").strip() or ("k_" + secrets.token_hex(6))
+        name = str(raw.get("name") or "").strip() or "未命名 Key"
+        return {
+            "id": kid,
+            "name": name[:64],
+            "key": key_val,
+            "enabled": bool(raw.get("enabled", True)),
+            "created_at": str(raw.get("created_at") or _utc_now_iso()),
+            "last_used_at": raw.get("last_used_at") or None,
+            "request_count": int(raw.get("request_count") or 0),
+        }
+
+    def _save_locked(self):
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._path.with_suffix(self._path.suffix + ".tmp")
+        payload = {"version": 1, "keys": self._keys}
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, self._path)
+        self._dirty = False
+        self._last_flush = time.time()
+
+    def _load_initial(self, seed_raw):
+        loaded = False
+        if self._path.exists():
+            try:
+                data = json.loads(self._path.read_text(encoding="utf-8"))
+                raw_list = data.get("keys") if isinstance(data, dict) else data
+                if isinstance(raw_list, list):
+                    seen_keys = set()
+                    for item in raw_list:
+                        norm = self._normalize_entry(item)
+                        if norm and norm["key"] not in seen_keys:
+                            seen_keys.add(norm["key"])
+                            self._keys.append(norm)
+                    loaded = True
+            except Exception:
+                loaded = False
+        if not loaded and seed_raw:
+            try:
+                raw_list = json.loads(seed_raw)
+                if isinstance(raw_list, list):
+                    seen_keys = set()
+                    for item in raw_list:
+                        norm = self._normalize_entry(item)
+                        if norm and norm["key"] not in seen_keys:
+                            seen_keys.add(norm["key"])
+                            self._keys.append(norm)
+                    if self._keys:
+                        self._save_locked()
+            except Exception:
+                pass
+
+    def _validate_key_value_locked(self, key_val, exclude_id=None):
+        if not key_val or len(key_val) < 8:
+            raise ValueError("Endpoint Key 长度至少 8 个字符")
+        if _same_secret(key_val, self._admin_key):
+            raise ValueError("Endpoint Key 不能与 Panel Admin Key 相同")
+        for item in self._keys:
+            if item["id"] != exclude_id and _same_secret(item["key"], key_val):
+                raise ValueError("Endpoint Key 已存在")
+
+    def list_keys(self):
+        with self._lock:
+            return [dict(item) for item in self._keys]
+
+    def create_key(self, name, key=None, enabled=True):
+        clean_name = str(name or "").strip()
+        if not clean_name:
+            raise ValueError("请提供 Key 备注名称")
+        key_val = str(key or "").strip() or ("sk-ep-" + secrets.token_urlsafe(24))
+        with self._lock:
+            self._validate_key_value_locked(key_val)
+            item = {
+                "id": "k_" + secrets.token_hex(6),
+                "name": clean_name[:64],
+                "key": key_val,
+                "enabled": bool(enabled),
+                "created_at": _utc_now_iso(),
+                "last_used_at": None,
+                "request_count": 0,
+            }
+            self._keys.append(item)
+            self._save_locked()
+            return dict(item)
+
+    def update_key(self, key_id, name=None, key=None, enabled=None, rotate=False):
+        with self._lock:
+            target = next((x for x in self._keys if x["id"] == key_id), None)
+            if target is None:
+                return None
+            if name is not None:
+                clean_name = str(name).strip()
+                if not clean_name:
+                    raise ValueError("名称不能为空")
+                target["name"] = clean_name[:64]
+            if rotate:
+                new_key = "sk-ep-" + secrets.token_urlsafe(24)
+                self._validate_key_value_locked(new_key, exclude_id=key_id)
+                target["key"] = new_key
+            elif key is not None:
+                new_key = str(key).strip()
+                self._validate_key_value_locked(new_key, exclude_id=key_id)
+                target["key"] = new_key
+            if enabled is not None:
+                target["enabled"] = bool(enabled)
+            self._save_locked()
+            return dict(target)
+
+    def delete_key(self, key_id):
+        with self._lock:
+            idx = next((i for i, x in enumerate(self._keys) if x["id"] == key_id), -1)
+            if idx < 0:
+                return False
+            self._keys.pop(idx)
+            self._save_locked()
+            return True
+
+    def authenticate(self, token):
+        tok = str(token or "").strip()
+        if not tok or _same_secret(tok, self._admin_key):
+            return None
+        with self._lock:
+            matched = None
+            for item in self._keys:
+                if item.get("enabled") and _same_secret(tok, item["key"]):
+                    matched = item
+                    break
+            if matched is None:
+                return None
+            matched["request_count"] = int(matched.get("request_count") or 0) + 1
+            matched["last_used_at"] = _utc_now_iso()
+            self._dirty = True
+            if time.time() - self._last_flush >= 10.0:
+                try:
+                    self._save_locked()
+                except Exception:
+                    pass
+            return matched["id"]
+
+
+KEY_STORE = EndpointKeyStore(ENDPOINT_KEYS_PATH, ENDPOINT_KEYS_SEED_RAW, API_KEY)
 
 INFERNIX_EFFORT_MAP = {
     "": "low",
@@ -1611,6 +1787,12 @@ PANEL_HTML = """<!doctype html>
   .tab { background:transparent; color:var(--mut); border:1px solid var(--bd); padding:5px 12px; border-radius:8px; cursor:pointer; font-size:12px; }
   .tab.on { background:var(--badge-bg); color:var(--acc); border-color:var(--badge-bd); }
   .login-box { max-width:400px; margin:12vh auto; background:var(--card); border:1px solid var(--bd); border-radius:14px; padding:26px; }
+  .key-form { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin:10px 0 12px; }
+  .key-form input[type=text] { min-width:190px; flex:1; }
+  .key-code { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:11.5px; background:var(--card2); border:1px solid var(--bd); border-radius:6px; padding:2px 7px; }
+  .btn-sm { padding:3px 8px; font-size:11.5px; border-radius:6px; }
+  .btn-danger { color:var(--err); border-color:rgba(248,113,113,.35); }
+  .badge-err { background:rgba(248,113,113,.14); color:var(--err); border-color:rgba(248,113,113,.35); }
   input[type=password] { width:100%; padding:10px 12px; border-radius:8px; border:1px solid var(--bd); background:var(--input-bg); color:var(--tx); font-size:14px; margin:12px 0; }
   .hide { display:none !important; }
   .ok { color:var(--ok); } .warn { color:var(--warn); } .err { color:var(--err); } .acc { color:var(--acc); }
@@ -1626,7 +1808,7 @@ PANEL_HTML = """<!doctype html>
       <option value="dark">暗色</option>
     </select>
   </div>
-  <div class="lbl">请输入 Endpoint API Token 登录查看 GPU、速度与会话详情</div>
+  <div class="lbl">请输入 Panel Admin Key 登录管理监控台（该 Key 仅用于后台管理，无法访问 /v1/* 推理端点）</div>
   <input id="tokInput" type="password" placeholder="sk-colab-..." onkeydown="if(event.key==='Enter')doLogin()">
   <button class="btn btn-pri" style="width:100%;padding:10px;" onclick="doLogin()">登录面板</button>
   <div id="loginErr" class="sub err"></div>
@@ -1672,25 +1854,117 @@ PANEL_HTML = """<!doctype html>
   </div>
 
   <div class="grid4">
-    <div class="card">
+    <div class="card" style="margin-bottom:12px;">
+    <div class="lbl">
+      <span>Endpoint API Keys 管理 <span class="badge badge-purp" style="margin-left:6px;">Panel Admin Key 已隔离，禁止访问 /v1/*</span></span>
+      <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+        <span id="epKeyCount" class="badge">0 启用 / 0 总计</span>
+        <button class="btn btn-sm" onclick="loadEndpointKeys()">刷新</button>
+        <button class="btn btn-sm" onclick="copyEndpointKeysConfig()">复制配置 JSON</button>
+      </span>
+    </div>
+    <div class="key-form">
+      <input id="newKeyName" type="text" placeholder="备注名称（如 claude-code / cherry-studio）" maxlength="64">
+      <input id="newKeyVal" type="text" placeholder="可选自定义 Key（留空自动生成 sk-ep-...）">
+      <button class="btn btn-pri" onclick="createEndpointKey()">+ 新增 Key</button>
+      <span id="epKeyMsg" class="sub" style="margin:0;min-height:0;"></span>
+    </div>
+    <div class="scroll" style="max-height:240px;">
+      <table>
+        <thead><tr><th>名称</th><th>Endpoint Key</th><th>状态</th><th>调用统计</th><th>创建时间</th><th>操作</th></tr></thead>
+        <tbody id="epKeysBody"><tr><td colspan="6" style="color:var(--mut);">加载中...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
       <div class="lbl"><span>GPU 显存与算力负载</span><span id="gpuTemp" class="acc">--</span></div>
       <div class="val-row"><div id="gpuMem" class="val">--</div><span id="gpuPct" class="val-pct">--</span></div>
       <div class="bar"><div id="gpuBar" style="width:0%"></div></div>
       <div id="gpuSub" class="sub">--</div>
     </div>
-    <div class="card">
+    <div class="card" style="margin-bottom:12px;">
+    <div class="lbl">
+      <span>Endpoint API Keys 管理 <span class="badge badge-purp" style="margin-left:6px;">Panel Admin Key 已隔离，禁止访问 /v1/*</span></span>
+      <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+        <span id="epKeyCount" class="badge">0 启用 / 0 总计</span>
+        <button class="btn btn-sm" onclick="loadEndpointKeys()">刷新</button>
+        <button class="btn btn-sm" onclick="copyEndpointKeysConfig()">复制配置 JSON</button>
+      </span>
+    </div>
+    <div class="key-form">
+      <input id="newKeyName" type="text" placeholder="备注名称（如 claude-code / cherry-studio）" maxlength="64">
+      <input id="newKeyVal" type="text" placeholder="可选自定义 Key（留空自动生成 sk-ep-...）">
+      <button class="btn btn-pri" onclick="createEndpointKey()">+ 新增 Key</button>
+      <span id="epKeyMsg" class="sub" style="margin:0;min-height:0;"></span>
+    </div>
+    <div class="scroll" style="max-height:240px;">
+      <table>
+        <thead><tr><th>名称</th><th>Endpoint Key</th><th>状态</th><th>调用统计</th><th>创建时间</th><th>操作</th></tr></thead>
+        <tbody id="epKeysBody"><tr><td colspan="6" style="color:var(--mut);">加载中...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
       <div class="lbl"><span>最新 Decode &amp; 引擎吞吐</span><span id="peakTag" class="ok">--</span></div>
       <div class="val-row"><div id="lastSpeed" class="val ok">--</div><span id="decPct" class="val-pct">--</span></div>
       <div class="bar"><div id="decBar" style="width:0%"></div></div>
       <div id="lastSub" class="sub">--</div>
     </div>
-    <div class="card">
+    <div class="card" style="margin-bottom:12px;">
+    <div class="lbl">
+      <span>Endpoint API Keys 管理 <span class="badge badge-purp" style="margin-left:6px;">Panel Admin Key 已隔离，禁止访问 /v1/*</span></span>
+      <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+        <span id="epKeyCount" class="badge">0 启用 / 0 总计</span>
+        <button class="btn btn-sm" onclick="loadEndpointKeys()">刷新</button>
+        <button class="btn btn-sm" onclick="copyEndpointKeysConfig()">复制配置 JSON</button>
+      </span>
+    </div>
+    <div class="key-form">
+      <input id="newKeyName" type="text" placeholder="备注名称（如 claude-code / cherry-studio）" maxlength="64">
+      <input id="newKeyVal" type="text" placeholder="可选自定义 Key（留空自动生成 sk-ep-...）">
+      <button class="btn btn-pri" onclick="createEndpointKey()">+ 新增 Key</button>
+      <span id="epKeyMsg" class="sub" style="margin:0;min-height:0;"></span>
+    </div>
+    <div class="scroll" style="max-height:240px;">
+      <table>
+        <thead><tr><th>名称</th><th>Endpoint Key</th><th>状态</th><th>调用统计</th><th>创建时间</th><th>操作</th></tr></thead>
+        <tbody id="epKeysBody"><tr><td colspan="6" style="color:var(--mut);">加载中...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
       <div class="lbl"><span>KV Cache &amp; Prefix 缓存池</span><span id="cacheAvgTag" class="acc">--</span></div>
       <div class="val-row"><div id="ctxInfo" class="val">--</div><span id="kvPct" class="val-pct">--</span></div>
       <div class="bar"><div id="kvBar" style="width:0%"></div></div>
       <div id="ctxSub" class="sub">--</div>
     </div>
-    <div class="card">
+    <div class="card" style="margin-bottom:12px;">
+    <div class="lbl">
+      <span>Endpoint API Keys 管理 <span class="badge badge-purp" style="margin-left:6px;">Panel Admin Key 已隔离，禁止访问 /v1/*</span></span>
+      <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+        <span id="epKeyCount" class="badge">0 启用 / 0 总计</span>
+        <button class="btn btn-sm" onclick="loadEndpointKeys()">刷新</button>
+        <button class="btn btn-sm" onclick="copyEndpointKeysConfig()">复制配置 JSON</button>
+      </span>
+    </div>
+    <div class="key-form">
+      <input id="newKeyName" type="text" placeholder="备注名称（如 claude-code / cherry-studio）" maxlength="64">
+      <input id="newKeyVal" type="text" placeholder="可选自定义 Key（留空自动生成 sk-ep-...）">
+      <button class="btn btn-pri" onclick="createEndpointKey()">+ 新增 Key</button>
+      <span id="epKeyMsg" class="sub" style="margin:0;min-height:0;"></span>
+    </div>
+    <div class="scroll" style="max-height:240px;">
+      <table>
+        <thead><tr><th>名称</th><th>Endpoint Key</th><th>状态</th><th>调用统计</th><th>创建时间</th><th>操作</th></tr></thead>
+        <tbody id="epKeysBody"><tr><td colspan="6" style="color:var(--mut);">加载中...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
       <div class="lbl"><span>宿主机 RAM / CPU / 磁盘</span><span id="cpuTag">--</span></div>
       <div class="val-row"><div id="ramInfo" class="val">--</div><span id="ramPct" class="val-pct">--</span></div>
       <div class="bar"><div id="ramBar" style="width:0%"></div></div>
@@ -1712,18 +1986,87 @@ PANEL_HTML = """<!doctype html>
   </div>
 
   <div class="grid2">
-    <div class="card">
+    <div class="card" style="margin-bottom:12px;">
+    <div class="lbl">
+      <span>Endpoint API Keys 管理 <span class="badge badge-purp" style="margin-left:6px;">Panel Admin Key 已隔离，禁止访问 /v1/*</span></span>
+      <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+        <span id="epKeyCount" class="badge">0 启用 / 0 总计</span>
+        <button class="btn btn-sm" onclick="loadEndpointKeys()">刷新</button>
+        <button class="btn btn-sm" onclick="copyEndpointKeysConfig()">复制配置 JSON</button>
+      </span>
+    </div>
+    <div class="key-form">
+      <input id="newKeyName" type="text" placeholder="备注名称（如 claude-code / cherry-studio）" maxlength="64">
+      <input id="newKeyVal" type="text" placeholder="可选自定义 Key（留空自动生成 sk-ep-...）">
+      <button class="btn btn-pri" onclick="createEndpointKey()">+ 新增 Key</button>
+      <span id="epKeyMsg" class="sub" style="margin:0;min-height:0;"></span>
+    </div>
+    <div class="scroll" style="max-height:240px;">
+      <table>
+        <thead><tr><th>名称</th><th>Endpoint Key</th><th>状态</th><th>调用统计</th><th>创建时间</th><th>操作</th></tr></thead>
+        <tbody id="epKeysBody"><tr><td colspan="6" style="color:var(--mut);">加载中...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
       <div class="lbl"><span>实时 Decode 吞吐趋势（5s 窗口 tok/s）</span><span id="tpPeak" class="ok">--</span></div>
       <svg id="tpChart" viewBox="0 0 640 140" style="width:100%;height:140px;display:block;"></svg>
     </div>
-    <div class="card">
+    <div class="card" style="margin-bottom:12px;">
+    <div class="lbl">
+      <span>Endpoint API Keys 管理 <span class="badge badge-purp" style="margin-left:6px;">Panel Admin Key 已隔离，禁止访问 /v1/*</span></span>
+      <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+        <span id="epKeyCount" class="badge">0 启用 / 0 总计</span>
+        <button class="btn btn-sm" onclick="loadEndpointKeys()">刷新</button>
+        <button class="btn btn-sm" onclick="copyEndpointKeysConfig()">复制配置 JSON</button>
+      </span>
+    </div>
+    <div class="key-form">
+      <input id="newKeyName" type="text" placeholder="备注名称（如 claude-code / cherry-studio）" maxlength="64">
+      <input id="newKeyVal" type="text" placeholder="可选自定义 Key（留空自动生成 sk-ep-...）">
+      <button class="btn btn-pri" onclick="createEndpointKey()">+ 新增 Key</button>
+      <span id="epKeyMsg" class="sub" style="margin:0;min-height:0;"></span>
+    </div>
+    <div class="scroll" style="max-height:240px;">
+      <table>
+        <thead><tr><th>名称</th><th>Endpoint Key</th><th>状态</th><th>调用统计</th><th>创建时间</th><th>操作</th></tr></thead>
+        <tbody id="epKeysBody"><tr><td colspan="6" style="color:var(--mut);">加载中...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
       <div class="lbl"><span>GPU 功耗 (W) &amp; 主机调度占用 (%)</span><span id="pwrPeak" class="warn">--</span></div>
       <svg id="pwrChart" viewBox="0 0 640 140" style="width:100%;height:140px;display:block;"></svg>
     </div>
   </div>
 
   <div class="grid3">
-    <div class="card">
+    <div class="card" style="margin-bottom:12px;">
+    <div class="lbl">
+      <span>Endpoint API Keys 管理 <span class="badge badge-purp" style="margin-left:6px;">Panel Admin Key 已隔离，禁止访问 /v1/*</span></span>
+      <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+        <span id="epKeyCount" class="badge">0 启用 / 0 总计</span>
+        <button class="btn btn-sm" onclick="loadEndpointKeys()">刷新</button>
+        <button class="btn btn-sm" onclick="copyEndpointKeysConfig()">复制配置 JSON</button>
+      </span>
+    </div>
+    <div class="key-form">
+      <input id="newKeyName" type="text" placeholder="备注名称（如 claude-code / cherry-studio）" maxlength="64">
+      <input id="newKeyVal" type="text" placeholder="可选自定义 Key（留空自动生成 sk-ep-...）">
+      <button class="btn btn-pri" onclick="createEndpointKey()">+ 新增 Key</button>
+      <span id="epKeyMsg" class="sub" style="margin:0;min-height:0;"></span>
+    </div>
+    <div class="scroll" style="max-height:240px;">
+      <table>
+        <thead><tr><th>名称</th><th>Endpoint Key</th><th>状态</th><th>调用统计</th><th>创建时间</th><th>操作</th></tr></thead>
+        <tbody id="epKeysBody"><tr><td colspan="6" style="color:var(--mut);">加载中...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
       <div class="lbl"><span>延迟分位与管道状态</span><span id="pipeHealth" class="ok">--</span></div>
       <table>
         <thead><tr><th>指标</th><th>均值</th><th>P50</th><th>P95</th><th>P99</th></tr></thead>
@@ -1731,11 +2074,57 @@ PANEL_HTML = """<!doctype html>
       </table>
       <div id="pipePills" class="pill-row"></div>
     </div>
-    <div class="card">
+    <div class="card" style="margin-bottom:12px;">
+    <div class="lbl">
+      <span>Endpoint API Keys 管理 <span class="badge badge-purp" style="margin-left:6px;">Panel Admin Key 已隔离，禁止访问 /v1/*</span></span>
+      <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+        <span id="epKeyCount" class="badge">0 启用 / 0 总计</span>
+        <button class="btn btn-sm" onclick="loadEndpointKeys()">刷新</button>
+        <button class="btn btn-sm" onclick="copyEndpointKeysConfig()">复制配置 JSON</button>
+      </span>
+    </div>
+    <div class="key-form">
+      <input id="newKeyName" type="text" placeholder="备注名称（如 claude-code / cherry-studio）" maxlength="64">
+      <input id="newKeyVal" type="text" placeholder="可选自定义 Key（留空自动生成 sk-ep-...）">
+      <button class="btn btn-pri" onclick="createEndpointKey()">+ 新增 Key</button>
+      <span id="epKeyMsg" class="sub" style="margin:0;min-height:0;"></span>
+    </div>
+    <div class="scroll" style="max-height:240px;">
+      <table>
+        <thead><tr><th>名称</th><th>Endpoint Key</th><th>状态</th><th>调用统计</th><th>创建时间</th><th>操作</th></tr></thead>
+        <tbody id="epKeysBody"><tr><td colspan="6" style="color:var(--mut);">加载中...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
       <div class="lbl"><span>并发 Batch 效率分布</span><span id="batchTot" class="acc">--</span></div>
       <div id="batchBox" class="sub" style="margin-top:2px;">--</div>
     </div>
-    <div class="card">
+    <div class="card" style="margin-bottom:12px;">
+    <div class="lbl">
+      <span>Endpoint API Keys 管理 <span class="badge badge-purp" style="margin-left:6px;">Panel Admin Key 已隔离，禁止访问 /v1/*</span></span>
+      <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+        <span id="epKeyCount" class="badge">0 启用 / 0 总计</span>
+        <button class="btn btn-sm" onclick="loadEndpointKeys()">刷新</button>
+        <button class="btn btn-sm" onclick="copyEndpointKeysConfig()">复制配置 JSON</button>
+      </span>
+    </div>
+    <div class="key-form">
+      <input id="newKeyName" type="text" placeholder="备注名称（如 claude-code / cherry-studio）" maxlength="64">
+      <input id="newKeyVal" type="text" placeholder="可选自定义 Key（留空自动生成 sk-ep-...）">
+      <button class="btn btn-pri" onclick="createEndpointKey()">+ 新增 Key</button>
+      <span id="epKeyMsg" class="sub" style="margin:0;min-height:0;"></span>
+    </div>
+    <div class="scroll" style="max-height:240px;">
+      <table>
+        <thead><tr><th>名称</th><th>Endpoint Key</th><th>状态</th><th>调用统计</th><th>创建时间</th><th>操作</th></tr></thead>
+        <tbody id="epKeysBody"><tr><td colspan="6" style="color:var(--mut);">加载中...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
       <div class="lbl"><span>引擎内核、投机解码与约束缓存</span><span id="specTag" class="acc">--</span></div>
       <table>
         <thead><tr><th>模块</th><th>规模 / 次数</th><th>均值 / 命中</th><th>峰值 / 详情</th></tr></thead>
@@ -1750,6 +2139,29 @@ PANEL_HTML = """<!doctype html>
       <table>
         <thead><tr><th>#</th><th>时间</th><th>协议</th><th>结束</th><th>Prompt</th><th>Cache 命中</th><th>Output</th><th>TTFT</th><th>Total</th><th>Prefill</th><th>Decode</th><th>DFlash2</th><th>Thinking</th></tr></thead>
         <tbody id="reqBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:12px;">
+    <div class="lbl">
+      <span>Endpoint API Keys 管理 <span class="badge badge-purp" style="margin-left:6px;">Panel Admin Key 已隔离，禁止访问 /v1/*</span></span>
+      <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+        <span id="epKeyCount" class="badge">0 启用 / 0 总计</span>
+        <button class="btn btn-sm" onclick="loadEndpointKeys()">刷新</button>
+        <button class="btn btn-sm" onclick="copyEndpointKeysConfig()">复制配置 JSON</button>
+      </span>
+    </div>
+    <div class="key-form">
+      <input id="newKeyName" type="text" placeholder="备注名称（如 claude-code / cherry-studio）" maxlength="64">
+      <input id="newKeyVal" type="text" placeholder="可选自定义 Key（留空自动生成 sk-ep-...）">
+      <button class="btn btn-pri" onclick="createEndpointKey()">+ 新增 Key</button>
+      <span id="epKeyMsg" class="sub" style="margin:0;min-height:0;"></span>
+    </div>
+    <div class="scroll" style="max-height:240px;">
+      <table>
+        <thead><tr><th>名称</th><th>Endpoint Key</th><th>状态</th><th>调用统计</th><th>创建时间</th><th>操作</th></tr></thead>
+        <tbody id="epKeysBody"><tr><td colspan="6" style="color:var(--mut);">加载中...</td></tr></tbody>
       </table>
     </div>
   </div>
@@ -2071,24 +2483,192 @@ function drawLineChart(svgId, series, key, color, maxFloor, unit) {
   return Math.max(...vals);
 }
 
+let endpointKeys = [];
+const revealedKeyIds = new Set();
+
+function setEpKeyMsg(msg, isErr) {
+  const el = $("epKeyMsg");
+  if (!el) return;
+  el.textContent = msg || "";
+  el.className = "sub " + (isErr ? "err" : "ok");
+  el.style.margin = "0";
+  el.style.minHeight = "0";
+}
+
+function maskEpKey(k) {
+  const s = String(k || "");
+  if (s.length <= 12) return "••••••••";
+  return s.slice(0, 8) + "••••" + s.slice(-4);
+}
+
+function renderEndpointKeys() {
+  const body = $("epKeysBody"), cnt = $("epKeyCount");
+  if (!body || !cnt) return;
+  const enabledCnt = endpointKeys.filter((x) => x.enabled).length;
+  cnt.textContent = enabledCnt + " 启用 / " + endpointKeys.length + " 总计";
+  if (!endpointKeys.length) {
+    body.innerHTML = '<tr><td colspan="6" style="color:var(--warn);">暂无 Endpoint Key：当前 /v1/* 端点会拒绝所有外部请求（包括 Panel Admin Key）。请先新增一个 Endpoint Key；如需重启保留，可在本机运行 node launcher.mjs sync-keys。</td></tr>';
+    return;
+  }
+  body.innerHTML = endpointKeys.map((k) => {
+    const shown = revealedKeyIds.has(k.id);
+    const displayKey = shown ? k.key : maskEpKey(k.key);
+    const stBadge = k.enabled ? '<span class="badge badge-ok">启用</span>' : '<span class="badge badge-err">禁用</span>';
+    const toggleLabel = k.enabled ? "禁用" : "启用";
+    const usedText = (k.request_count || 0) + " 次" + (k.last_used_at ? (" · " + String(k.last_used_at).replace("T", " ").replace("Z", "")) : "");
+    const createdText = String(k.created_at || "--").replace("T", " ").replace("Z", "");
+    return "<tr>" +
+      "<td><strong>" + escHtml(k.name) + "</strong></td>" +
+      '<td><span class="key-code">' + escHtml(displayKey) + '</span> ' +
+        '<button class="btn btn-sm" onclick="toggleRevealKey(' + JSON.stringify(k.id).replace(/"/g, "&quot;") + ')">' + (shown ? "隐藏" : "显示") + "</button> " +
+        '<button class="btn btn-sm" onclick="copyEndpointKey(' + JSON.stringify(k.id).replace(/"/g, "&quot;") + ')">复制</button></td>' +
+      "<td>" + stBadge + "</td>" +
+      "<td>" + escHtml(usedText) + "</td>" +
+      "<td>" + escHtml(createdText) + "</td>" +
+      '<td style="display:flex;gap:5px;flex-wrap:wrap;">' +
+        '<button class="btn btn-sm" onclick="renameEndpointKey(' + JSON.stringify(k.id).replace(/"/g, "&quot;") + ')">改名</button>' +
+        '<button class="btn btn-sm" onclick="rotateEndpointKey(' + JSON.stringify(k.id).replace(/"/g, "&quot;") + ')">轮换</button>' +
+        '<button class="btn btn-sm" onclick="toggleEndpointKey(' + JSON.stringify(k.id).replace(/"/g, "&quot;") + "," + (!k.enabled) + ')">' + toggleLabel + "</button>" +
+        '<button class="btn btn-sm btn-danger" onclick="deleteEndpointKey(' + JSON.stringify(k.id).replace(/"/g, "&quot;") + ')">删除</button>' +
+      "</td>" +
+    "</tr>";
+  }).join("");
+}
+
+async function loadEndpointKeys() {
+  try {
+    const r = await fetch("/api/panel/keys", { cache: "no-store" });
+    if (!r.ok) return;
+    const d = await r.json();
+    endpointKeys = Array.isArray(d.keys) ? d.keys : [];
+    renderEndpointKeys();
+  } catch (e) {
+    setEpKeyMsg("加载失败: " + e.message, true);
+  }
+}
+
+async function createEndpointKey() {
+  const nameEl = $("newKeyName"), valEl = $("newKeyVal");
+  const name = (nameEl?.value || "").trim();
+  const key = (valEl?.value || "").trim();
+  if (!name) { setEpKeyMsg("请填写备注名称", true); return; }
+  setEpKeyMsg("创建中...", false);
+  try {
+    const r = await fetch("/api/panel/keys", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, key: key || undefined })
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) { setEpKeyMsg(d.error || ("HTTP " + r.status), true); return; }
+    if (nameEl) nameEl.value = "";
+    if (valEl) valEl.value = "";
+    if (d.item?.id) revealedKeyIds.add(d.item.id);
+    setEpKeyMsg("已创建 Key: " + (d.item?.name || ""), false);
+    await loadEndpointKeys();
+  } catch (e) {
+    setEpKeyMsg("创建失败: " + e.message, true);
+  }
+}
+
+async function renameEndpointKey(id) {
+  const cur = endpointKeys.find((x) => x.id === id);
+  const nextName = window.prompt("输入新的备注名称:", cur?.name || "");
+  if (nextName === null) return;
+  const trimmed = nextName.trim();
+  if (!trimmed) { setEpKeyMsg("名称不能为空", true); return; }
+  const r = await fetch("/api/panel/keys/" + encodeURIComponent(id), {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: trimmed })
+  });
+  const d = await r.json();
+  if (!r.ok || !d.ok) { setEpKeyMsg(d.error || ("HTTP " + r.status), true); return; }
+  setEpKeyMsg("已更新名称", false);
+  await loadEndpointKeys();
+}
+
+async function rotateEndpointKey(id) {
+  if (!window.confirm("确定轮换该 Endpoint Key？轮换后旧密钥会立即失效。")) return;
+  const r = await fetch("/api/panel/keys/" + encodeURIComponent(id), {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ rotate: true })
+  });
+  const d = await r.json();
+  if (!r.ok || !d.ok) { setEpKeyMsg(d.error || ("HTTP " + r.status), true); return; }
+  revealedKeyIds.add(id);
+  setEpKeyMsg("密钥已轮换并立即生效", false);
+  await loadEndpointKeys();
+}
+
+async function toggleEndpointKey(id, enabled) {
+  const r = await fetch("/api/panel/keys/" + encodeURIComponent(id), {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled: !!enabled })
+  });
+  const d = await r.json();
+  if (!r.ok || !d.ok) { setEpKeyMsg(d.error || ("HTTP " + r.status), true); return; }
+  setEpKeyMsg(enabled ? "已启用 Key" : "已禁用 Key", false);
+  await loadEndpointKeys();
+}
+
+async function deleteEndpointKey(id) {
+  const cur = endpointKeys.find((x) => x.id === id);
+  if (!window.confirm("确定删除 Endpoint Key [" + (cur?.name || id) + "]？删除后立即失效。")) return;
+  const r = await fetch("/api/panel/keys/" + encodeURIComponent(id), { method: "DELETE" });
+  const d = await r.json();
+  if (!r.ok || !d.ok) { setEpKeyMsg(d.error || ("HTTP " + r.status), true); return; }
+  revealedKeyIds.delete(id);
+  setEpKeyMsg("已删除 Key", false);
+  await loadEndpointKeys();
+}
+
+function toggleRevealKey(id) {
+  if (revealedKeyIds.has(id)) revealedKeyIds.delete(id);
+  else revealedKeyIds.add(id);
+  renderEndpointKeys();
+}
+
+async function copyEndpointKey(id) {
+  const cur = endpointKeys.find((x) => x.id === id);
+  if (!cur) return;
+  try {
+    await navigator.clipboard.writeText(cur.key);
+    setEpKeyMsg("已复制 Key: " + cur.name, false);
+  } catch (_) {
+    window.prompt("请手动复制 Endpoint Key:", cur.key);
+  }
+}
+
+async function copyEndpointKeysConfig() {
+  const payload = JSON.stringify({
+    endpoint_keys: endpointKeys.map((k) => ({
+      id: k.id,
+      name: k.name,
+      key: k.key,
+      enabled: !!k.enabled,
+      created_at: k.created_at
+    }))
+  }, null, 2);
+  try {
+    await navigator.clipboard.writeText(payload);
+    setEpKeyMsg("已复制 config.local.json 片段（也可在本机运行 node launcher.mjs sync-keys）", false);
+  } catch (_) {
+    window.prompt("复制以下 JSON 到 config.local.json:", payload);
+  }
+}
+
 async function runQuickTest() {
   const btn = $("benchBtn");
   btn.disabled = true; btn.textContent = "测速中...";
-  $("testRes").textContent = "正在通过当前接口发送测试请求...";
+  $("testRes").textContent = "正在通过面板管理接口发送测试请求...";
   const t0 = performance.now();
   try {
-    const r = await fetch("/v1/chat/completions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model: $("mAlias").textContent,
-        messages: [{ role: "user", content: "输出 1 到 30 的平方数 JSON 数组，不要多余解释。" }],
-        reasoning_effort: "low",
-        max_tokens: 512,
-        stream: false
-      })
-    });
+    const r = await fetch("/api/panel/quick-test", { method: "POST" });
     const d = await r.json();
+    if (!r.ok) throw new Error(d?.error?.message || d?.error || ("HTTP " + r.status));
     const dt = ((performance.now() - t0) / 1000).toFixed(2);
     const tok = d?.usage?.completion_tokens || 0;
     $("testRes").textContent = "实测完成: " + tok + " tok / " + dt + "s (" + (tok / Number(dt)).toFixed(1) + " tok/s)";
@@ -2263,7 +2843,7 @@ function applySnapshot(d) {
 async function initApp() {
   $("loginView").classList.add("hide");
   $("appView").classList.remove("hide");
-  await refresh();
+  await Promise.all([refresh(), loadEndpointKeys()]);
   startStream();
 }
 
@@ -2291,9 +2871,17 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, code, obj, extra_headers=None):
         payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        has_unread_body = not getattr(self, "_body_consumed", False) and (
+            int(self.headers.get("Content-Length") or 0) > 0
+            or bool(self.headers.get("Transfer-Encoding"))
+        )
+        if has_unread_body:
+            self.close_connection = True
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
+        if has_unread_body:
+            self.send_header("Connection", "close")
         if extra_headers:
             for hk, hv in extra_headers:
                 self.send_header(hk, hv)
@@ -2319,26 +2907,51 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 return v.strip()
         return ""
 
-    def _is_authorized(self):
-        if not API_KEY:
-            return True
+    def _extract_request_key(self):
         auth = self.headers.get("Authorization") or ""
         if auth.lower().startswith("bearer "):
-            token = auth[7:].strip()
-            if hmac.compare_digest(token, API_KEY):
-                return True
+            tok = auth[7:].strip()
+            if tok:
+                return tok
         x_key = (self.headers.get("x-api-key") or "").strip()
-        if x_key and hmac.compare_digest(x_key, API_KEY):
+        if x_key:
+            return x_key
+        return ""
+
+    def _is_panel_authorized(self):
+        if not API_KEY:
+            return True
+        tok = self._extract_request_key()
+        if tok and hmac.compare_digest(tok, API_KEY):
             return True
         c_tok = self._cookie_token()
         if c_tok and SESSION_TOKEN and hmac.compare_digest(c_tok, SESSION_TOKEN):
             return True
         return False
 
+    def _is_endpoint_authorized(self):
+        # Strictly forbid Panel Admin Key and Panel Session Cookies on /v1/* and /props.
+        tok = self._extract_request_key()
+        return KEY_STORE.authenticate(tok) is not None
+
+    def _read_json_body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        self._body_consumed = True
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
     def _forward(self):
-        path_only = self.path.split("?", 1)[0]
+        self._body_consumed = False
+        raw_path = self.path.split("?", 1)[0] or "/"
+        path_only = posixpath.normpath(raw_path)
+        if not path_only.startswith("/"):
+            path_only = "/" + path_only
         if self.command == "GET" and path_only == "/__proxy_health":
-            self._send_json(200, {"ok": True, "proxy": "colab-effort-proxy"})
+            self._send_json(200, {"ok": True, "proxy": "colab-effort-proxy", "admin_key_isolated": True})
             return
 
         if path_only == "/metrics":
@@ -2350,14 +2963,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
             return
 
         if self.command == "POST" and path_only == "/api/panel/login":
-            length = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(length) if length > 0 else b"{}"
-            try:
-                tok = str((json.loads(raw.decode("utf-8")) or {}).get("token", "")).strip()
-            except Exception:
-                tok = ""
+            tok = str(self._read_json_body().get("token", "")).strip()
             if API_KEY and not (tok and hmac.compare_digest(tok, API_KEY)):
-                self._send_json(401, {"ok": False, "error": "API Token 无效"})
+                self._send_json(401, {"ok": False, "error": "Panel Admin Key 无效"})
                 return
             cookie_val = f"{SESSION_COOKIE_NAME}={SESSION_TOKEN}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400"
             self._send_json(200, {"ok": True}, [("Set-Cookie", cookie_val)])
@@ -2368,15 +2976,108 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True}, [("Set-Cookie", cookie_val)])
             return
 
+        if path_only == "/api/panel/keys":
+            if not self._is_panel_authorized():
+                self._send_json(401, {"ok": False, "error": "Unauthorized"})
+                return
+            if self.command == "GET":
+                self._send_json(200, {"ok": True, "keys": KEY_STORE.list_keys(), "admin_key_isolated": True})
+                return
+            if self.command == "POST":
+                body = self._read_json_body()
+                try:
+                    item = KEY_STORE.create_key(
+                        name=body.get("name", ""),
+                        key=body.get("key"),
+                        enabled=body.get("enabled", True),
+                    )
+                    self._send_json(201, {"ok": True, "item": item})
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(405, {"ok": False, "error": "Method not allowed"})
+            return
+
+        if path_only.startswith("/api/panel/keys/"):
+            if not self._is_panel_authorized():
+                self._send_json(401, {"ok": False, "error": "Unauthorized"})
+                return
+            key_id = path_only[len("/api/panel/keys/"):].strip("/")
+            if not key_id or "/" in key_id:
+                self._send_json(404, {"ok": False, "error": "Key not found"})
+                return
+            if self.command == "PATCH":
+                body = self._read_json_body()
+                try:
+                    item = KEY_STORE.update_key(
+                        key_id,
+                        name=body.get("name") if "name" in body else None,
+                        key=body.get("key") if "key" in body else None,
+                        enabled=body.get("enabled") if "enabled" in body else None,
+                        rotate=bool(body.get("rotate", False)),
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                if item is None:
+                    self._send_json(404, {"ok": False, "error": "Key not found"})
+                    return
+                self._send_json(200, {"ok": True, "item": item})
+                return
+            if self.command == "DELETE":
+                if not KEY_STORE.delete_key(key_id):
+                    self._send_json(404, {"ok": False, "error": "Key not found"})
+                    return
+                self._send_json(200, {"ok": True, "deleted": key_id})
+                return
+            self._send_json(405, {"ok": False, "error": "Method not allowed"})
+            return
+
+        if self.command == "POST" and path_only == "/api/panel/quick-test":
+            if not self._is_panel_authorized():
+                self._send_json(401, {"ok": False, "error": "Unauthorized"})
+                return
+            test_payload = json.dumps({
+                "model": MODEL_ALIAS or BACKEND_MODEL or "Qwen4-35B-A3B",
+                "messages": [{"role": "user", "content": "输出 1 到 30 的平方数 JSON 数组，不要多余解释。"}],
+                "reasoning_effort": "low",
+                "max_tokens": 512,
+                "stream": False,
+            }, ensure_ascii=False).encode("utf-8")
+            norm_body = normalize_payload(test_payload, "/v1/chat/completions")
+            conn = http.client.HTTPConnection("127.0.0.1", BACKEND_PORT, timeout=180)
+            try:
+                conn.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    body=norm_body,
+                    headers={"Content-Type": "application/json", "Content-Length": str(len(norm_body))},
+                )
+                resp = conn.getresponse()
+                raw_resp = resp.read()
+                rewritten = rewrite_response_json("/v1/chat/completions", raw_resp)
+                self.send_response(resp.status, resp.reason)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(rewritten)))
+                self.end_headers()
+                if rewritten:
+                    self.wfile.write(rewritten)
+                    self.wfile.flush()
+            except Exception as exc:
+                self._send_json(502, {"ok": False, "error": str(exc)})
+            finally:
+                conn.close()
+            return
+
         if self.command == "GET" and path_only == "/api/panel/snapshot":
-            if not self._is_authorized():
+            if not self._is_panel_authorized():
                 self._send_json(401, {"ok": False, "error": "Unauthorized"})
                 return
             self._send_json(200, collect_snapshot())
             return
 
         if self.command == "GET" and path_only == "/api/panel/stream":
-            if not self._is_authorized():
+            if not self._is_panel_authorized():
                 self._send_json(401, {"ok": False, "error": "Unauthorized"})
                 return
             qs = parse_qs(self.path.partition("?")[2])
@@ -2400,12 +3101,13 @@ class ProxyHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return
 
-        if (path_only.startswith("/v1/") or path_only == "/props") and not self._is_authorized():
-            self._send_json(401, {"error": {"code": 401, "message": "Invalid API Key"}})
+        if (path_only == "/v1" or path_only.startswith("/v1/") or path_only == "/props") and not self._is_endpoint_authorized():
+            self._send_json(401, {"error": {"code": 401, "message": "Invalid Endpoint API Key"}})
             return
 
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length > 0 else b""
+        self._body_consumed = True
 
         ctype = (self.headers.get("Content-Type") or "").lower()
         if self.command == "POST" and path_only in TARGET_PATHS and "application/json" in ctype and body:
@@ -2467,6 +3169,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         self._forward()
 
+    def do_PATCH(self):
+        self._forward()
+
     def do_DELETE(self):
         self._forward()
 
@@ -2501,6 +3206,7 @@ def start_effort_proxy(
     engine: str,
     model_alias: str,
     backend_model: str,
+    endpoint_keys: list[dict[str, Any]] | None = None,
 ) -> subprocess.Popen[str]:
     PROXY_SCRIPT.write_text(PROXY_SOURCE, encoding="utf-8")
     PROXY_SCRIPT.chmod(0o755)
@@ -2510,6 +3216,7 @@ def start_effort_proxy(
     env["COLAB_PROXY_ENGINE"] = engine
     env["COLAB_PROXY_MODEL_ALIAS"] = model_alias
     env["COLAB_PROXY_BACKEND_MODEL"] = backend_model
+    env["COLAB_PROXY_ENDPOINT_KEYS_SEED"] = json.dumps(endpoint_keys or [], ensure_ascii=False)
     proc = subprocess.Popen(
         [sys.executable, "-u", str(PROXY_SCRIPT), str(listen_port), str(backend_port)],
         stdin=subprocess.DEVNULL,
@@ -2561,7 +3268,15 @@ def main() -> int:
     wait_for_server_ready(proc, backend_port, cfg["api_key"])
     model_alias = str(cfg.get("model_alias") or "").strip() or cfg["model_repo"].split("/")[-1]
     backend_model = detect_backend_model_id(backend_port, cfg["api_key"], cfg["model_repo"].split("/")[-1])
-    start_effort_proxy(port, backend_port, cfg["api_key"], meta["engine"], model_alias, backend_model)
+    start_effort_proxy(
+        port,
+        backend_port,
+        cfg["api_key"],
+        meta["engine"],
+        model_alias,
+        backend_model,
+        endpoint_keys=cfg.get("endpoint_keys") or [],
+    )
     public_url = start_tunnel(cfg)
 
     result = {

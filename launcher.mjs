@@ -88,6 +88,7 @@ export function mergeConfig(exampleCfg, localCfg = {}, flags = {}) {
   if (String(merged.accelerator || '').toUpperCase() !== 'G4') {
     throw new Error(`本项目已锁定仅使用 G4 (96GB) 实例，拒绝使用 ${merged.accelerator}`);
   }
+  merged.endpoint_keys = Array.isArray(merged.endpoint_keys) ? merged.endpoint_keys : [];
   return merged;
 }
 
@@ -260,10 +261,39 @@ async function cmdStart(flags) {
   console.log(`Multimodal : ${state.multimodal ? `是 (${state.mmproj_file})` : '否'}`);
   console.log(`Context    : ${state.ctx_size}`);
   console.log(`API Base   : ${state.public_url}/v1`);
-  console.log(`API Key    : ${state.api_key}`);
+  console.log(`Panel URL  : ${state.public_url}/`);
+  console.log(`Admin Key  : ${state.api_key} (仅用于管理面板，禁止访问 /v1/*)`);
   console.log('==========================================');
+  console.log(`创建推理Key: 请登录 ${state.public_url}/ 在面板中新增 Endpoint Key`);
+  console.log(`同步到本地 : node launcher.mjs sync-keys`);
   console.log(`本地测试   : node launcher.mjs chat "你好，介绍一下你自己"`);
   console.log(`释放实例   : node launcher.mjs stop`);
+}
+
+async function resolveEndpointKeyForChat(state, flags) {
+  if (flags['endpoint-key']) {
+    return String(flags['endpoint-key']).trim();
+  }
+  const localCfg = readJsonIfExists(LOCAL_CFG_PATH, {});
+  const localList = Array.isArray(localCfg.endpoint_keys) ? localCfg.endpoint_keys : [];
+  const localActive = localList.find((k) => k && k.enabled !== false && String(k.key || '').trim());
+  if (localActive) {
+    return String(localActive.key).trim();
+  }
+  if (state.api_key && state.public_url) {
+    const res = await fetch(`${state.public_url}/api/panel/keys`, {
+      headers: { Authorization: `Bearer ${state.api_key}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const remoteActive = (data?.keys || []).find((k) => k && k.enabled !== false && String(k.key || '').trim());
+      if (remoteActive) {
+        return String(remoteActive.key).trim();
+      }
+    }
+  }
+  throw new Error('未找到可用的 Endpoint Key。Panel Admin Key 禁止访问 /v1/*，请先在后台面板新增 Endpoint Key 或通过 --endpoint-key 指定。');
 }
 
 async function cmdChat(positionals, flags) {
@@ -275,6 +305,7 @@ async function cmdChat(positionals, flags) {
     throw new Error('未找到 state.json，请先运行 node launcher.mjs start');
   }
   const state = JSON.parse(fs.readFileSync(STATE_PATH, 'utf8'));
+  const endpointKey = await resolveEndpointKeyForChat(state, flags);
   const messages = buildChatMessages({ prompt, image: flags.image });
 
   const body = {
@@ -292,7 +323,7 @@ async function cmdChat(positionals, flags) {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${state.api_key}`,
+      Authorization: `Bearer ${endpointKey}`,
     },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(180_000),
@@ -326,17 +357,58 @@ async function cmdStatus() {
     const state = JSON.parse(fs.readFileSync(STATE_PATH, 'utf8'));
     console.log(`当前端点   : ${state.public_url}/v1 (${state.model_repo})`);
     try {
-      const r = await fetch(`${state.public_url}/v1/models`, {
+      const r = await fetch(`${state.public_url}/api/panel/snapshot`, {
         headers: { Authorization: `Bearer ${state.api_key}` },
         signal: AbortSignal.timeout(10_000),
       });
       console.log(`隧道探活   : ${r.ok ? '在线 (200)' : `异常 (${r.status})`}`);
+      if (r.ok) {
+        const kr = await fetch(`${state.public_url}/api/panel/keys`, {
+          headers: { Authorization: `Bearer ${state.api_key}` },
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (kr.ok) {
+          const kd = await kr.json();
+          const list = Array.isArray(kd?.keys) ? kd.keys : [];
+          const enabledCnt = list.filter((k) => k?.enabled).length;
+          console.log(`EndpointKey: ${enabledCnt} 启用 / ${list.length} 总计`);
+        }
+      }
     } catch (err) {
       console.log(`隧道探活   : 不可达 (${err.message})`);
     }
   } else {
     console.log('当前端点   : 无本地 state.json');
   }
+}
+
+async function cmdSyncKeys() {
+  if (!fs.existsSync(STATE_PATH)) {
+    throw new Error('未找到 state.json，请先运行 node launcher.mjs start');
+  }
+  const state = JSON.parse(fs.readFileSync(STATE_PATH, 'utf8'));
+  const res = await fetch(`${state.public_url}/api/panel/keys`, {
+    headers: { Authorization: `Bearer ${state.api_key}` },
+    signal: AbortSignal.timeout(15_000),
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`拉取 Endpoint Keys 失败 HTTP ${res.status}: ${text}`);
+  }
+  const data = JSON.parse(text);
+  const keys = Array.isArray(data?.keys) ? data.keys : [];
+  const sanitized = keys.map((k) => ({
+    id: k.id,
+    name: k.name,
+    key: k.key,
+    enabled: Boolean(k.enabled),
+    created_at: k.created_at,
+  }));
+  const localCfg = readJsonIfExists(LOCAL_CFG_PATH, {});
+  localCfg.endpoint_keys = sanitized;
+  fs.writeFileSync(LOCAL_CFG_PATH, JSON.stringify(localCfg, null, 2) + '\n', 'utf8');
+  const enabledCnt = sanitized.filter((k) => k.enabled).length;
+  console.log(`[sync-keys] 已同步 ${sanitized.length} 条 Endpoint Keys (${enabledCnt} 启用) 到 config.local.json`);
 }
 
 async function cmdStop() {
@@ -377,17 +449,21 @@ async function main() {
     case 'status':
       await cmdStatus();
       break;
+    case 'sync-keys':
+      await cmdSyncKeys();
+      break;
     case 'stop':
       await cmdStop();
       break;
     default:
       console.log(
         [
-          '用法: node launcher.mjs <start|chat|status|stop> [选项]',
-          '  start   [--repo <hf_repo>] [--quant Q6_K] [--ctx 1048576] [--gpu G4] [--cf-token ...] [--cf-url ...]',
-          '  chat    "<prompt>" [--image <local_file_or_url>] [--max-tokens 512] [--reasoning off|low|high]',
-          '  status  查看 CU 余额、活跃实例与隧道探活',
-          '  stop    释放当前 Colab 实例并清理 state.json',
+          '用法: node launcher.mjs <start|chat|status|sync-keys|stop> [选项]',
+          '  start     [--repo <hf_repo>] [--quant Q6_K] [--ctx 1048576] [--gpu G4] [--cf-token ...] [--cf-url ...]',
+          '  chat      "<prompt>" [--image <local_file_or_url>] [--endpoint-key <key>] [--max-tokens 512] [--reasoning off|low|high]',
+          '  status    查看 CU 余额、活跃实例、隧道探活与 Endpoint Keys 统计',
+          '  sync-keys 从远端面板同步 Endpoint Keys 到 config.local.json（持久化方案 A）',
+          '  stop      释放当前 Colab 实例并清理 state.json',
         ].join('\n')
       );
   }

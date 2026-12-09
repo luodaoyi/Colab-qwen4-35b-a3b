@@ -27,6 +27,7 @@
   "sniper_interval": 30,
   "port": 8000,
   "api_key": "",
+  "endpoint_keys": [],
   "hf_token": "",
   "tunnel": "cloudflare",
   "cloudflared_token": "",
