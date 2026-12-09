@@ -143,9 +143,18 @@ test('mergeConfig parses loop flags and PANEL_HTML embedded JavaScript parses cl
   const bootPy = fs.readFileSync(path.join(ROOT, 'remote', 'bootstrap.py'), 'utf8');
   const htmlMatch = bootPy.match(/PANEL_HTML = """([\s\S]*?)"""/);
   assert.ok(htmlMatch, 'PANEL_HTML should exist in bootstrap.py');
+  assert.ok(!htmlMatch[1].includes('epKeysBody'), 'PANEL_HTML must not embed Key Manager table');
+  assert.ok(htmlMatch[1].includes('href="/manager"'), 'PANEL_HTML should link to /manager');
   const scriptMatch = htmlMatch[1].match(/<script>([\s\S]*?)<\/script>/);
   assert.ok(scriptMatch, '<script> block should exist in PANEL_HTML');
   assert.doesNotThrow(() => new Function(scriptMatch[1]));
+
+  const mgrMatch = bootPy.match(/MANAGER_HTML = """([\s\S]*?)"""/);
+  assert.ok(mgrMatch, 'MANAGER_HTML should exist in bootstrap.py');
+  assert.ok(mgrMatch[1].includes('epKeysBody'), 'MANAGER_HTML must contain epKeysBody');
+  const mgrScriptMatch = mgrMatch[1].match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(mgrScriptMatch, '<script> block should exist in MANAGER_HTML');
+  assert.doesNotThrow(() => new Function(mgrScriptMatch[1]));
 });
 
 test('mergeConfig preserves endpoint_keys array and parses sync-keys / --endpoint-key', () => {
@@ -313,6 +322,27 @@ test('proxy strictly isolates Panel Admin Key from /v1/* and supports Endpoint K
       headers: { Authorization: `Bearer ${created.key}` },
     });
     assert.equal(epModels.status, 200);
+
+    const epChat = await fetch(`${baseUrl()}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${created.key}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'Qwen4-35B-A3B', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(epChat.status, 200);
+
+    const mgrPage = await fetch(`${baseUrl()}/manager`);
+    assert.equal(mgrPage.status, 200);
+    assert.match(await mgrPage.text(), /epKeysBody/);
+
+    const snapRes = await fetch(`${baseUrl()}/api/panel/snapshot`, {
+      headers: { Authorization: `Bearer ${adminKey}` },
+    });
+    assert.equal(snapRes.status, 200);
+    const snapJson = await snapRes.json();
+    assert.ok(
+      (snapJson.proxy_access_logs || []).some((x) => x.key_alias === 'claude-code' && x.path === '/v1/chat/completions'),
+      'proxy_access_logs should record key_alias for /v1/chat/completions'
+    );
 
     const epPanel = await fetch(`${baseUrl()}/api/panel/keys`, {
       headers: { Authorization: `Bearer ${created.key}` },

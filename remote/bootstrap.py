@@ -842,6 +842,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -855,7 +856,7 @@ MODEL_ALIAS = os.environ.get("COLAB_PROXY_MODEL_ALIAS", "").strip()
 BACKEND_MODEL = os.environ.get("COLAB_PROXY_BACKEND_MODEL", "").strip()
 ENDPOINT_KEYS_PATH = Path(os.environ.get("COLAB_PROXY_ENDPOINT_KEYS_PATH", "/content/endpoint_keys.json"))
 ENDPOINT_KEYS_SEED_RAW = os.environ.get("COLAB_PROXY_ENDPOINT_KEYS_SEED", "")
-SERVER_LOG_PATH = Path("/tmp/llm_server.log")
+SERVER_LOG_PATH = Path(os.environ.get("COLAB_PROXY_SERVER_LOG_PATH", "/tmp/llm_server.log"))
 SESSION_COOKIE_NAME = "colab_panel_auth"
 SESSION_TOKEN = (
     hmac.new(API_KEY.encode("utf-8"), b"colab-panel-session", hashlib.sha256).hexdigest()
@@ -1027,10 +1028,72 @@ class EndpointKeyStore:
                     self._save_locked()
                 except Exception:
                     pass
-            return matched["id"]
+            return {"id": matched["id"], "name": matched["name"]}
+
+    def get_alias(self, key_id, fallback=""):
+        with self._lock:
+            target = next((x for x in self._keys if x["id"] == key_id), None)
+            if target is not None:
+                return target.get("name") or fallback
+            return fallback
 
 
 KEY_STORE = EndpointKeyStore(ENDPOINT_KEYS_PATH, ENDPOINT_KEYS_SEED_RAW, API_KEY)
+
+
+class RequestAccessTracker:
+    """Thread-safe tracker for recent proxy inference requests and Key aliases."""
+
+    def __init__(self, maxlen=200):
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._in_flight = {}
+        self._recent = deque(maxlen=maxlen)
+
+    def begin(self, key_id, key_alias, path):
+        now = time.time()
+        hms = time.strftime("%H:%M:%S", time.localtime(now))
+        with self._lock:
+            self._seq += 1
+            seq = self._seq
+            self._in_flight[seq] = {
+                "seq": seq,
+                "key_id": key_id or "",
+                "key_alias": key_alias or "未知 Key",
+                "path": path,
+                "started_at": now,
+                "started_hms": hms,
+            }
+            return seq
+
+    def finish(self, seq, status=200):
+        if not seq:
+            return
+        now = time.time()
+        hms = time.strftime("%H:%M:%S", time.localtime(now))
+        with self._lock:
+            entry = self._in_flight.pop(seq, None)
+            if not entry:
+                return
+            entry["finished_at"] = now
+            entry["finished_hms"] = hms
+            entry["status"] = int(status)
+            entry["duration_ms"] = round((now - entry["started_at"]) * 1000.0, 1)
+            self._recent.append(entry)
+
+    def active(self):
+        with self._lock:
+            return [dict(v) for v in self._in_flight.values()]
+
+    def recent(self, limit=50):
+        with self._lock:
+            items = list(self._recent)
+        if limit:
+            items = items[-limit:]
+        return list(reversed(items))
+
+
+REQUEST_TRACKER = RequestAccessTracker()
 
 INFERNIX_EFFORT_MAP = {
     "": "low",
@@ -1650,6 +1713,64 @@ def collect_snapshot():
     start_ts = prom["gauges"].get("infernix_server_start_time_seconds")
     uptime_sec = int(max(0, time.time() - start_ts)) if start_ts else None
 
+    def _hms_to_sec(hms):
+        try:
+            parts = [int(x) for x in str(hms).split(":")]
+            if len(parts) == 3:
+                return parts[0] * 3600 + parts[1] * 60 + parts[2]
+        except Exception:
+            pass
+        return None
+
+    def _resolve_alias(tr):
+        kid = tr.get("key_id") or ""
+        fallback = tr.get("key_alias") or ""
+        return KEY_STORE.get_alias(kid, fallback) if kid and kid != "panel_quick_test" else fallback
+
+    active_list = list(started.values())
+    active_traces = REQUEST_TRACKER.active()
+    if active_list and active_traces:
+        used_tr = set()
+        for act in active_list:
+            asec = _hms_to_sec(act.get("time"))
+            best_idx, best_diff = None, 999
+            for idx, tr in enumerate(active_traces):
+                if idx in used_tr:
+                    continue
+                tsec = _hms_to_sec(tr.get("started_hms"))
+                diff = abs(asec - tsec) if (asec is not None and tsec is not None) else 0
+                if diff <= 5 and diff < best_diff:
+                    best_diff = diff
+                    best_idx = idx
+            if best_idx is not None:
+                used_tr.add(best_idx)
+                act["key_alias"] = _resolve_alias(active_traces[best_idx])
+
+    recent_slice = list(reversed(recent_requests[-50:]))
+    recent_traces = REQUEST_TRACKER.recent(100)
+    if recent_slice and recent_traces:
+        used_rec = set()
+        for req_item in recent_slice:
+            rsec = _hms_to_sec(req_item.get("time"))
+            best_idx, best_diff = None, 999
+            for idx, tr in enumerate(recent_traces):
+                if idx in used_rec:
+                    continue
+                tsec = _hms_to_sec(tr.get("finished_hms") or tr.get("started_hms"))
+                diff = abs(rsec - tsec) if (rsec is not None and tsec is not None) else 0
+                if diff <= 5 and diff < best_diff:
+                    best_diff = diff
+                    best_idx = idx
+            if best_idx is not None:
+                used_rec.add(best_idx)
+                req_item["key_alias"] = _resolve_alias(recent_traces[best_idx])
+
+    proxy_logs = []
+    for tr in REQUEST_TRACKER.recent(50):
+        item_tr = dict(tr)
+        item_tr["key_alias"] = _resolve_alias(tr)
+        proxy_logs.append(item_tr)
+
     return {
         "ok": True,
         "gpu": read_gpu_info(),
@@ -1668,8 +1789,9 @@ def collect_snapshot():
             "total_prompt_tokens": sum_prompt,
             "total_output_tokens": sum_output,
         },
-        "active_requests": list(started.values()),
-        "recent_requests": list(reversed(recent_requests[-50:])),
+        "active_requests": active_list,
+        "recent_requests": recent_slice,
+        "proxy_access_logs": proxy_logs,
         "throughput_series": throughput_series[-60:],
         "logs": lines[-120:],
     }
@@ -1839,6 +1961,7 @@ PANEL_HTML = """<!doctype html>
         <option value="3000">3s 推送</option>
         <option value="5000">5s 推送</option>
       </select>
+      <a class="btn" href="/manager" style="text-decoration:none;">Key 管理</a>
       <button id="benchBtn" class="btn btn-pri" onclick="runQuickTest()">一键测速</button>
       <button id="pauseBtn" class="btn" onclick="togglePause()">暂停</button>
       <button class="btn" onclick="doLogout()">退出</button>
@@ -1854,117 +1977,25 @@ PANEL_HTML = """<!doctype html>
   </div>
 
   <div class="grid4">
-    <div class="card" style="margin-bottom:12px;">
-    <div class="lbl">
-      <span>Endpoint API Keys 管理 <span class="badge badge-purp" style="margin-left:6px;">Panel Admin Key 已隔离，禁止访问 /v1/*</span></span>
-      <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-        <span id="epKeyCount" class="badge">0 启用 / 0 总计</span>
-        <button class="btn btn-sm" onclick="loadEndpointKeys()">刷新</button>
-        <button class="btn btn-sm" onclick="copyEndpointKeysConfig()">复制配置 JSON</button>
-      </span>
-    </div>
-    <div class="key-form">
-      <input id="newKeyName" type="text" placeholder="备注名称（如 claude-code / cherry-studio）" maxlength="64">
-      <input id="newKeyVal" type="text" placeholder="可选自定义 Key（留空自动生成 sk-ep-...）">
-      <button class="btn btn-pri" onclick="createEndpointKey()">+ 新增 Key</button>
-      <span id="epKeyMsg" class="sub" style="margin:0;min-height:0;"></span>
-    </div>
-    <div class="scroll" style="max-height:240px;">
-      <table>
-        <thead><tr><th>名称</th><th>Endpoint Key</th><th>状态</th><th>调用统计</th><th>创建时间</th><th>操作</th></tr></thead>
-        <tbody id="epKeysBody"><tr><td colspan="6" style="color:var(--mut);">加载中...</td></tr></tbody>
-      </table>
-    </div>
-  </div>
-
-  <div class="card">
+    <div class="card">
       <div class="lbl"><span>GPU 显存与算力负载</span><span id="gpuTemp" class="acc">--</span></div>
       <div class="val-row"><div id="gpuMem" class="val">--</div><span id="gpuPct" class="val-pct">--</span></div>
       <div class="bar"><div id="gpuBar" style="width:0%"></div></div>
       <div id="gpuSub" class="sub">--</div>
     </div>
-    <div class="card" style="margin-bottom:12px;">
-    <div class="lbl">
-      <span>Endpoint API Keys 管理 <span class="badge badge-purp" style="margin-left:6px;">Panel Admin Key 已隔离，禁止访问 /v1/*</span></span>
-      <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-        <span id="epKeyCount" class="badge">0 启用 / 0 总计</span>
-        <button class="btn btn-sm" onclick="loadEndpointKeys()">刷新</button>
-        <button class="btn btn-sm" onclick="copyEndpointKeysConfig()">复制配置 JSON</button>
-      </span>
-    </div>
-    <div class="key-form">
-      <input id="newKeyName" type="text" placeholder="备注名称（如 claude-code / cherry-studio）" maxlength="64">
-      <input id="newKeyVal" type="text" placeholder="可选自定义 Key（留空自动生成 sk-ep-...）">
-      <button class="btn btn-pri" onclick="createEndpointKey()">+ 新增 Key</button>
-      <span id="epKeyMsg" class="sub" style="margin:0;min-height:0;"></span>
-    </div>
-    <div class="scroll" style="max-height:240px;">
-      <table>
-        <thead><tr><th>名称</th><th>Endpoint Key</th><th>状态</th><th>调用统计</th><th>创建时间</th><th>操作</th></tr></thead>
-        <tbody id="epKeysBody"><tr><td colspan="6" style="color:var(--mut);">加载中...</td></tr></tbody>
-      </table>
-    </div>
-  </div>
-
-  <div class="card">
+    <div class="card">
       <div class="lbl"><span>最新 Decode &amp; 引擎吞吐</span><span id="peakTag" class="ok">--</span></div>
       <div class="val-row"><div id="lastSpeed" class="val ok">--</div><span id="decPct" class="val-pct">--</span></div>
       <div class="bar"><div id="decBar" style="width:0%"></div></div>
       <div id="lastSub" class="sub">--</div>
     </div>
-    <div class="card" style="margin-bottom:12px;">
-    <div class="lbl">
-      <span>Endpoint API Keys 管理 <span class="badge badge-purp" style="margin-left:6px;">Panel Admin Key 已隔离，禁止访问 /v1/*</span></span>
-      <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-        <span id="epKeyCount" class="badge">0 启用 / 0 总计</span>
-        <button class="btn btn-sm" onclick="loadEndpointKeys()">刷新</button>
-        <button class="btn btn-sm" onclick="copyEndpointKeysConfig()">复制配置 JSON</button>
-      </span>
-    </div>
-    <div class="key-form">
-      <input id="newKeyName" type="text" placeholder="备注名称（如 claude-code / cherry-studio）" maxlength="64">
-      <input id="newKeyVal" type="text" placeholder="可选自定义 Key（留空自动生成 sk-ep-...）">
-      <button class="btn btn-pri" onclick="createEndpointKey()">+ 新增 Key</button>
-      <span id="epKeyMsg" class="sub" style="margin:0;min-height:0;"></span>
-    </div>
-    <div class="scroll" style="max-height:240px;">
-      <table>
-        <thead><tr><th>名称</th><th>Endpoint Key</th><th>状态</th><th>调用统计</th><th>创建时间</th><th>操作</th></tr></thead>
-        <tbody id="epKeysBody"><tr><td colspan="6" style="color:var(--mut);">加载中...</td></tr></tbody>
-      </table>
-    </div>
-  </div>
-
-  <div class="card">
+    <div class="card">
       <div class="lbl"><span>KV Cache &amp; Prefix 缓存池</span><span id="cacheAvgTag" class="acc">--</span></div>
       <div class="val-row"><div id="ctxInfo" class="val">--</div><span id="kvPct" class="val-pct">--</span></div>
       <div class="bar"><div id="kvBar" style="width:0%"></div></div>
       <div id="ctxSub" class="sub">--</div>
     </div>
-    <div class="card" style="margin-bottom:12px;">
-    <div class="lbl">
-      <span>Endpoint API Keys 管理 <span class="badge badge-purp" style="margin-left:6px;">Panel Admin Key 已隔离，禁止访问 /v1/*</span></span>
-      <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-        <span id="epKeyCount" class="badge">0 启用 / 0 总计</span>
-        <button class="btn btn-sm" onclick="loadEndpointKeys()">刷新</button>
-        <button class="btn btn-sm" onclick="copyEndpointKeysConfig()">复制配置 JSON</button>
-      </span>
-    </div>
-    <div class="key-form">
-      <input id="newKeyName" type="text" placeholder="备注名称（如 claude-code / cherry-studio）" maxlength="64">
-      <input id="newKeyVal" type="text" placeholder="可选自定义 Key（留空自动生成 sk-ep-...）">
-      <button class="btn btn-pri" onclick="createEndpointKey()">+ 新增 Key</button>
-      <span id="epKeyMsg" class="sub" style="margin:0;min-height:0;"></span>
-    </div>
-    <div class="scroll" style="max-height:240px;">
-      <table>
-        <thead><tr><th>名称</th><th>Endpoint Key</th><th>状态</th><th>调用统计</th><th>创建时间</th><th>操作</th></tr></thead>
-        <tbody id="epKeysBody"><tr><td colspan="6" style="color:var(--mut);">加载中...</td></tr></tbody>
-      </table>
-    </div>
-  </div>
-
-  <div class="card">
+    <div class="card">
       <div class="lbl"><span>宿主机 RAM / CPU / 磁盘</span><span id="cpuTag">--</span></div>
       <div class="val-row"><div id="ramInfo" class="val">--</div><span id="ramPct" class="val-pct">--</span></div>
       <div class="bar"><div id="ramBar" style="width:0%"></div></div>
@@ -1986,87 +2017,18 @@ PANEL_HTML = """<!doctype html>
   </div>
 
   <div class="grid2">
-    <div class="card" style="margin-bottom:12px;">
-    <div class="lbl">
-      <span>Endpoint API Keys 管理 <span class="badge badge-purp" style="margin-left:6px;">Panel Admin Key 已隔离，禁止访问 /v1/*</span></span>
-      <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-        <span id="epKeyCount" class="badge">0 启用 / 0 总计</span>
-        <button class="btn btn-sm" onclick="loadEndpointKeys()">刷新</button>
-        <button class="btn btn-sm" onclick="copyEndpointKeysConfig()">复制配置 JSON</button>
-      </span>
-    </div>
-    <div class="key-form">
-      <input id="newKeyName" type="text" placeholder="备注名称（如 claude-code / cherry-studio）" maxlength="64">
-      <input id="newKeyVal" type="text" placeholder="可选自定义 Key（留空自动生成 sk-ep-...）">
-      <button class="btn btn-pri" onclick="createEndpointKey()">+ 新增 Key</button>
-      <span id="epKeyMsg" class="sub" style="margin:0;min-height:0;"></span>
-    </div>
-    <div class="scroll" style="max-height:240px;">
-      <table>
-        <thead><tr><th>名称</th><th>Endpoint Key</th><th>状态</th><th>调用统计</th><th>创建时间</th><th>操作</th></tr></thead>
-        <tbody id="epKeysBody"><tr><td colspan="6" style="color:var(--mut);">加载中...</td></tr></tbody>
-      </table>
-    </div>
-  </div>
-
-  <div class="card">
+    <div class="card">
       <div class="lbl"><span>实时 Decode 吞吐趋势（5s 窗口 tok/s）</span><span id="tpPeak" class="ok">--</span></div>
       <svg id="tpChart" viewBox="0 0 640 140" style="width:100%;height:140px;display:block;"></svg>
     </div>
-    <div class="card" style="margin-bottom:12px;">
-    <div class="lbl">
-      <span>Endpoint API Keys 管理 <span class="badge badge-purp" style="margin-left:6px;">Panel Admin Key 已隔离，禁止访问 /v1/*</span></span>
-      <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-        <span id="epKeyCount" class="badge">0 启用 / 0 总计</span>
-        <button class="btn btn-sm" onclick="loadEndpointKeys()">刷新</button>
-        <button class="btn btn-sm" onclick="copyEndpointKeysConfig()">复制配置 JSON</button>
-      </span>
-    </div>
-    <div class="key-form">
-      <input id="newKeyName" type="text" placeholder="备注名称（如 claude-code / cherry-studio）" maxlength="64">
-      <input id="newKeyVal" type="text" placeholder="可选自定义 Key（留空自动生成 sk-ep-...）">
-      <button class="btn btn-pri" onclick="createEndpointKey()">+ 新增 Key</button>
-      <span id="epKeyMsg" class="sub" style="margin:0;min-height:0;"></span>
-    </div>
-    <div class="scroll" style="max-height:240px;">
-      <table>
-        <thead><tr><th>名称</th><th>Endpoint Key</th><th>状态</th><th>调用统计</th><th>创建时间</th><th>操作</th></tr></thead>
-        <tbody id="epKeysBody"><tr><td colspan="6" style="color:var(--mut);">加载中...</td></tr></tbody>
-      </table>
-    </div>
-  </div>
-
-  <div class="card">
+    <div class="card">
       <div class="lbl"><span>GPU 功耗 (W) &amp; 主机调度占用 (%)</span><span id="pwrPeak" class="warn">--</span></div>
       <svg id="pwrChart" viewBox="0 0 640 140" style="width:100%;height:140px;display:block;"></svg>
     </div>
   </div>
 
   <div class="grid3">
-    <div class="card" style="margin-bottom:12px;">
-    <div class="lbl">
-      <span>Endpoint API Keys 管理 <span class="badge badge-purp" style="margin-left:6px;">Panel Admin Key 已隔离，禁止访问 /v1/*</span></span>
-      <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-        <span id="epKeyCount" class="badge">0 启用 / 0 总计</span>
-        <button class="btn btn-sm" onclick="loadEndpointKeys()">刷新</button>
-        <button class="btn btn-sm" onclick="copyEndpointKeysConfig()">复制配置 JSON</button>
-      </span>
-    </div>
-    <div class="key-form">
-      <input id="newKeyName" type="text" placeholder="备注名称（如 claude-code / cherry-studio）" maxlength="64">
-      <input id="newKeyVal" type="text" placeholder="可选自定义 Key（留空自动生成 sk-ep-...）">
-      <button class="btn btn-pri" onclick="createEndpointKey()">+ 新增 Key</button>
-      <span id="epKeyMsg" class="sub" style="margin:0;min-height:0;"></span>
-    </div>
-    <div class="scroll" style="max-height:240px;">
-      <table>
-        <thead><tr><th>名称</th><th>Endpoint Key</th><th>状态</th><th>调用统计</th><th>创建时间</th><th>操作</th></tr></thead>
-        <tbody id="epKeysBody"><tr><td colspan="6" style="color:var(--mut);">加载中...</td></tr></tbody>
-      </table>
-    </div>
-  </div>
-
-  <div class="card">
+    <div class="card">
       <div class="lbl"><span>延迟分位与管道状态</span><span id="pipeHealth" class="ok">--</span></div>
       <table>
         <thead><tr><th>指标</th><th>均值</th><th>P50</th><th>P95</th><th>P99</th></tr></thead>
@@ -2074,57 +2036,11 @@ PANEL_HTML = """<!doctype html>
       </table>
       <div id="pipePills" class="pill-row"></div>
     </div>
-    <div class="card" style="margin-bottom:12px;">
-    <div class="lbl">
-      <span>Endpoint API Keys 管理 <span class="badge badge-purp" style="margin-left:6px;">Panel Admin Key 已隔离，禁止访问 /v1/*</span></span>
-      <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-        <span id="epKeyCount" class="badge">0 启用 / 0 总计</span>
-        <button class="btn btn-sm" onclick="loadEndpointKeys()">刷新</button>
-        <button class="btn btn-sm" onclick="copyEndpointKeysConfig()">复制配置 JSON</button>
-      </span>
-    </div>
-    <div class="key-form">
-      <input id="newKeyName" type="text" placeholder="备注名称（如 claude-code / cherry-studio）" maxlength="64">
-      <input id="newKeyVal" type="text" placeholder="可选自定义 Key（留空自动生成 sk-ep-...）">
-      <button class="btn btn-pri" onclick="createEndpointKey()">+ 新增 Key</button>
-      <span id="epKeyMsg" class="sub" style="margin:0;min-height:0;"></span>
-    </div>
-    <div class="scroll" style="max-height:240px;">
-      <table>
-        <thead><tr><th>名称</th><th>Endpoint Key</th><th>状态</th><th>调用统计</th><th>创建时间</th><th>操作</th></tr></thead>
-        <tbody id="epKeysBody"><tr><td colspan="6" style="color:var(--mut);">加载中...</td></tr></tbody>
-      </table>
-    </div>
-  </div>
-
-  <div class="card">
+    <div class="card">
       <div class="lbl"><span>并发 Batch 效率分布</span><span id="batchTot" class="acc">--</span></div>
       <div id="batchBox" class="sub" style="margin-top:2px;">--</div>
     </div>
-    <div class="card" style="margin-bottom:12px;">
-    <div class="lbl">
-      <span>Endpoint API Keys 管理 <span class="badge badge-purp" style="margin-left:6px;">Panel Admin Key 已隔离，禁止访问 /v1/*</span></span>
-      <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-        <span id="epKeyCount" class="badge">0 启用 / 0 总计</span>
-        <button class="btn btn-sm" onclick="loadEndpointKeys()">刷新</button>
-        <button class="btn btn-sm" onclick="copyEndpointKeysConfig()">复制配置 JSON</button>
-      </span>
-    </div>
-    <div class="key-form">
-      <input id="newKeyName" type="text" placeholder="备注名称（如 claude-code / cherry-studio）" maxlength="64">
-      <input id="newKeyVal" type="text" placeholder="可选自定义 Key（留空自动生成 sk-ep-...）">
-      <button class="btn btn-pri" onclick="createEndpointKey()">+ 新增 Key</button>
-      <span id="epKeyMsg" class="sub" style="margin:0;min-height:0;"></span>
-    </div>
-    <div class="scroll" style="max-height:240px;">
-      <table>
-        <thead><tr><th>名称</th><th>Endpoint Key</th><th>状态</th><th>调用统计</th><th>创建时间</th><th>操作</th></tr></thead>
-        <tbody id="epKeysBody"><tr><td colspan="6" style="color:var(--mut);">加载中...</td></tr></tbody>
-      </table>
-    </div>
-  </div>
-
-  <div class="card">
+    <div class="card">
       <div class="lbl"><span>引擎内核、投机解码与约束缓存</span><span id="specTag" class="acc">--</span></div>
       <table>
         <thead><tr><th>模块</th><th>规模 / 次数</th><th>均值 / 命中</th><th>峰值 / 详情</th></tr></thead>
@@ -2137,31 +2053,8 @@ PANEL_HTML = """<!doctype html>
     <div class="lbl"><span>最近 50 条请求性能明细</span><span id="testRes" class="acc"></span></div>
     <div class="scroll">
       <table>
-        <thead><tr><th>#</th><th>时间</th><th>协议</th><th>结束</th><th>Prompt</th><th>Cache 命中</th><th>Output</th><th>TTFT</th><th>Total</th><th>Prefill</th><th>Decode</th><th>DFlash2</th><th>Thinking</th></tr></thead>
+        <thead><tr><th>#</th><th>时间</th><th>Key 别名</th><th>协议</th><th>结束</th><th>Prompt</th><th>Cache 命中</th><th>Output</th><th>TTFT</th><th>Total</th><th>Prefill</th><th>Decode</th><th>DFlash2</th><th>Thinking</th></tr></thead>
         <tbody id="reqBody"></tbody>
-      </table>
-    </div>
-  </div>
-
-  <div class="card" style="margin-bottom:12px;">
-    <div class="lbl">
-      <span>Endpoint API Keys 管理 <span class="badge badge-purp" style="margin-left:6px;">Panel Admin Key 已隔离，禁止访问 /v1/*</span></span>
-      <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-        <span id="epKeyCount" class="badge">0 启用 / 0 总计</span>
-        <button class="btn btn-sm" onclick="loadEndpointKeys()">刷新</button>
-        <button class="btn btn-sm" onclick="copyEndpointKeysConfig()">复制配置 JSON</button>
-      </span>
-    </div>
-    <div class="key-form">
-      <input id="newKeyName" type="text" placeholder="备注名称（如 claude-code / cherry-studio）" maxlength="64">
-      <input id="newKeyVal" type="text" placeholder="可选自定义 Key（留空自动生成 sk-ep-...）">
-      <button class="btn btn-pri" onclick="createEndpointKey()">+ 新增 Key</button>
-      <span id="epKeyMsg" class="sub" style="margin:0;min-height:0;"></span>
-    </div>
-    <div class="scroll" style="max-height:240px;">
-      <table>
-        <thead><tr><th>名称</th><th>Endpoint Key</th><th>状态</th><th>调用统计</th><th>创建时间</th><th>操作</th></tr></thead>
-        <tbody id="epKeysBody"><tr><td colspan="6" style="color:var(--mut);">加载中...</td></tr></tbody>
       </table>
     </div>
   </div>
@@ -2284,6 +2177,7 @@ function renderLiveTips(d) {
     const item = {
       id,
       time: r.time || "--",
+      key_alias: r.key_alias || "",
       protocol: r.protocol || "",
       finish: r.finish || "stop",
       prompt: r.prompt || "--",
@@ -2321,7 +2215,7 @@ function renderLiveTips(d) {
         '<span class="pill">累计产出 ' + Number(d?.analytics?.kv?.generation_tokens_total || 0).toLocaleString() + ' tok</span>' +
       '</div>' +
       '<div class="lf-prog"><div style="width:' + Math.max(18, pct) + '%"></div></div>' +
-      act.slice(0, 3).map((a) => '<div class="lf-active-line">#' + escHtml(a.id) + ' (' + escHtml(a.time) + ') · ' + escHtml(a.info) + '</div>').join("");
+      act.slice(0, 3).map((a) => '<div class="lf-active-line">#' + escHtml(a.id) + ' (' + escHtml(a.time) + ')' + (a.key_alias ? (' · [' + escHtml(a.key_alias) + ']') : '') + ' · ' + escHtml(a.info) + '</div>').join("");
   } else {
     const latest = tipHistory[0];
     if (headTitle) {
@@ -2339,7 +2233,7 @@ function renderLiveTips(d) {
     histEl.innerHTML = tipHistory.map((h) => {
       const fCls = /cancel|fail|err/i.test(h.finish) ? "err" : (/length/i.test(h.finish) ? "warn" : "ok");
       return '<div class="lf-item">' +
-        '<div class="lf-item-top"><span><strong>#' + escHtml(h.id) + '</strong> · ' + escHtml(h.time) + '</span><span class="' + fCls + '">' + escHtml(h.finish) + ' · ' + escHtml(h.decode) + '</span></div>' +
+        '<div class="lf-item-top"><span><strong>#' + escHtml(h.id) + '</strong> · ' + escHtml(h.time) + (h.key_alias ? (' · <span class="acc">' + escHtml(h.key_alias) + '</span>') : '') + '</span><span class="' + fCls + '">' + escHtml(h.finish) + ' · ' + escHtml(h.decode) + '</span></div>' +
         '<div class="lf-item-meta"><span>P:' + escHtml(h.prompt) + '</span><span>缓存:' + escHtml(h.cache) + '</span><span>O:' + escHtml(h.output) + '</span><span>首字:' + escHtml(h.ttft) + '</span><span>总:' + escHtml(h.total) + '</span>' + (h.dflash2 ? ('<span>DF2:' + escHtml(h.dflash2) + '</span>') : '') + '</div>' +
       '</div>';
     }).join("");
@@ -2481,183 +2375,6 @@ function drawLineChart(svgId, series, key, color, maxFloor, unit) {
   }).join(" ");
   svg.innerHTML = grid + '<polyline fill="none" stroke="' + color + '" stroke-width="2.2" points="' + pts + '"/>';
   return Math.max(...vals);
-}
-
-let endpointKeys = [];
-const revealedKeyIds = new Set();
-
-function setEpKeyMsg(msg, isErr) {
-  const el = $("epKeyMsg");
-  if (!el) return;
-  el.textContent = msg || "";
-  el.className = "sub " + (isErr ? "err" : "ok");
-  el.style.margin = "0";
-  el.style.minHeight = "0";
-}
-
-function maskEpKey(k) {
-  const s = String(k || "");
-  if (s.length <= 12) return "••••••••";
-  return s.slice(0, 8) + "••••" + s.slice(-4);
-}
-
-function renderEndpointKeys() {
-  const body = $("epKeysBody"), cnt = $("epKeyCount");
-  if (!body || !cnt) return;
-  const enabledCnt = endpointKeys.filter((x) => x.enabled).length;
-  cnt.textContent = enabledCnt + " 启用 / " + endpointKeys.length + " 总计";
-  if (!endpointKeys.length) {
-    body.innerHTML = '<tr><td colspan="6" style="color:var(--warn);">暂无 Endpoint Key：当前 /v1/* 端点会拒绝所有外部请求（包括 Panel Admin Key）。请先新增一个 Endpoint Key；如需重启保留，可在本机运行 node launcher.mjs sync-keys。</td></tr>';
-    return;
-  }
-  body.innerHTML = endpointKeys.map((k) => {
-    const shown = revealedKeyIds.has(k.id);
-    const displayKey = shown ? k.key : maskEpKey(k.key);
-    const stBadge = k.enabled ? '<span class="badge badge-ok">启用</span>' : '<span class="badge badge-err">禁用</span>';
-    const toggleLabel = k.enabled ? "禁用" : "启用";
-    const usedText = (k.request_count || 0) + " 次" + (k.last_used_at ? (" · " + String(k.last_used_at).replace("T", " ").replace("Z", "")) : "");
-    const createdText = String(k.created_at || "--").replace("T", " ").replace("Z", "");
-    return "<tr>" +
-      "<td><strong>" + escHtml(k.name) + "</strong></td>" +
-      '<td><span class="key-code">' + escHtml(displayKey) + '</span> ' +
-        '<button class="btn btn-sm" onclick="toggleRevealKey(' + JSON.stringify(k.id).replace(/"/g, "&quot;") + ')">' + (shown ? "隐藏" : "显示") + "</button> " +
-        '<button class="btn btn-sm" onclick="copyEndpointKey(' + JSON.stringify(k.id).replace(/"/g, "&quot;") + ')">复制</button></td>' +
-      "<td>" + stBadge + "</td>" +
-      "<td>" + escHtml(usedText) + "</td>" +
-      "<td>" + escHtml(createdText) + "</td>" +
-      '<td style="display:flex;gap:5px;flex-wrap:wrap;">' +
-        '<button class="btn btn-sm" onclick="renameEndpointKey(' + JSON.stringify(k.id).replace(/"/g, "&quot;") + ')">改名</button>' +
-        '<button class="btn btn-sm" onclick="rotateEndpointKey(' + JSON.stringify(k.id).replace(/"/g, "&quot;") + ')">轮换</button>' +
-        '<button class="btn btn-sm" onclick="toggleEndpointKey(' + JSON.stringify(k.id).replace(/"/g, "&quot;") + "," + (!k.enabled) + ')">' + toggleLabel + "</button>" +
-        '<button class="btn btn-sm btn-danger" onclick="deleteEndpointKey(' + JSON.stringify(k.id).replace(/"/g, "&quot;") + ')">删除</button>' +
-      "</td>" +
-    "</tr>";
-  }).join("");
-}
-
-async function loadEndpointKeys() {
-  try {
-    const r = await fetch("/api/panel/keys", { cache: "no-store" });
-    if (!r.ok) return;
-    const d = await r.json();
-    endpointKeys = Array.isArray(d.keys) ? d.keys : [];
-    renderEndpointKeys();
-  } catch (e) {
-    setEpKeyMsg("加载失败: " + e.message, true);
-  }
-}
-
-async function createEndpointKey() {
-  const nameEl = $("newKeyName"), valEl = $("newKeyVal");
-  const name = (nameEl?.value || "").trim();
-  const key = (valEl?.value || "").trim();
-  if (!name) { setEpKeyMsg("请填写备注名称", true); return; }
-  setEpKeyMsg("创建中...", false);
-  try {
-    const r = await fetch("/api/panel/keys", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, key: key || undefined })
-    });
-    const d = await r.json();
-    if (!r.ok || !d.ok) { setEpKeyMsg(d.error || ("HTTP " + r.status), true); return; }
-    if (nameEl) nameEl.value = "";
-    if (valEl) valEl.value = "";
-    if (d.item?.id) revealedKeyIds.add(d.item.id);
-    setEpKeyMsg("已创建 Key: " + (d.item?.name || ""), false);
-    await loadEndpointKeys();
-  } catch (e) {
-    setEpKeyMsg("创建失败: " + e.message, true);
-  }
-}
-
-async function renameEndpointKey(id) {
-  const cur = endpointKeys.find((x) => x.id === id);
-  const nextName = window.prompt("输入新的备注名称:", cur?.name || "");
-  if (nextName === null) return;
-  const trimmed = nextName.trim();
-  if (!trimmed) { setEpKeyMsg("名称不能为空", true); return; }
-  const r = await fetch("/api/panel/keys/" + encodeURIComponent(id), {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name: trimmed })
-  });
-  const d = await r.json();
-  if (!r.ok || !d.ok) { setEpKeyMsg(d.error || ("HTTP " + r.status), true); return; }
-  setEpKeyMsg("已更新名称", false);
-  await loadEndpointKeys();
-}
-
-async function rotateEndpointKey(id) {
-  if (!window.confirm("确定轮换该 Endpoint Key？轮换后旧密钥会立即失效。")) return;
-  const r = await fetch("/api/panel/keys/" + encodeURIComponent(id), {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ rotate: true })
-  });
-  const d = await r.json();
-  if (!r.ok || !d.ok) { setEpKeyMsg(d.error || ("HTTP " + r.status), true); return; }
-  revealedKeyIds.add(id);
-  setEpKeyMsg("密钥已轮换并立即生效", false);
-  await loadEndpointKeys();
-}
-
-async function toggleEndpointKey(id, enabled) {
-  const r = await fetch("/api/panel/keys/" + encodeURIComponent(id), {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ enabled: !!enabled })
-  });
-  const d = await r.json();
-  if (!r.ok || !d.ok) { setEpKeyMsg(d.error || ("HTTP " + r.status), true); return; }
-  setEpKeyMsg(enabled ? "已启用 Key" : "已禁用 Key", false);
-  await loadEndpointKeys();
-}
-
-async function deleteEndpointKey(id) {
-  const cur = endpointKeys.find((x) => x.id === id);
-  if (!window.confirm("确定删除 Endpoint Key [" + (cur?.name || id) + "]？删除后立即失效。")) return;
-  const r = await fetch("/api/panel/keys/" + encodeURIComponent(id), { method: "DELETE" });
-  const d = await r.json();
-  if (!r.ok || !d.ok) { setEpKeyMsg(d.error || ("HTTP " + r.status), true); return; }
-  revealedKeyIds.delete(id);
-  setEpKeyMsg("已删除 Key", false);
-  await loadEndpointKeys();
-}
-
-function toggleRevealKey(id) {
-  if (revealedKeyIds.has(id)) revealedKeyIds.delete(id);
-  else revealedKeyIds.add(id);
-  renderEndpointKeys();
-}
-
-async function copyEndpointKey(id) {
-  const cur = endpointKeys.find((x) => x.id === id);
-  if (!cur) return;
-  try {
-    await navigator.clipboard.writeText(cur.key);
-    setEpKeyMsg("已复制 Key: " + cur.name, false);
-  } catch (_) {
-    window.prompt("请手动复制 Endpoint Key:", cur.key);
-  }
-}
-
-async function copyEndpointKeysConfig() {
-  const payload = JSON.stringify({
-    endpoint_keys: endpointKeys.map((k) => ({
-      id: k.id,
-      name: k.name,
-      key: k.key,
-      enabled: !!k.enabled,
-      created_at: k.created_at
-    }))
-  }, null, 2);
-  try {
-    await navigator.clipboard.writeText(payload);
-    setEpKeyMsg("已复制 config.local.json 片段（也可在本机运行 node launcher.mjs sync-keys）", false);
-  } catch (_) {
-    window.prompt("复制以下 JSON 到 config.local.json:", payload);
-  }
 }
 
 async function runQuickTest() {
@@ -2834,7 +2551,7 @@ function applySnapshot(d) {
   $("pwrPeak").textContent = "峰值功耗 " + pwrPeak.toFixed(0) + " W";
 
   $("reqBody").innerHTML = reqs.map(x => (
-    "<tr><td>#" + x.id + "</td><td>" + x.time + "</td><td>" + x.protocol + "</td><td>" + (x.finish || "-") + "</td><td>" + (x.prompt || "-") + "</td><td>" + (x.cache || "-") + "</td><td>" + (x.output || "-") + "</td><td>" + (x.ttft || "-") + "</td><td>" + (x.total || "-") + "</td><td>" + (x.prefill || "-") + "</td><td class='ok'>" + (x.decode || "-") + "</td><td>" + (x.dflash2 || "-") + "</td><td>" + (x.thinking || "-") + "</td></tr>"
+    "<tr><td>#" + x.id + "</td><td>" + x.time + "</td><td class='acc'>" + escHtml(x.key_alias || "-") + "</td><td>" + x.protocol + "</td><td>" + (x.finish || "-") + "</td><td>" + (x.prompt || "-") + "</td><td>" + (x.cache || "-") + "</td><td>" + (x.output || "-") + "</td><td>" + (x.ttft || "-") + "</td><td>" + (x.total || "-") + "</td><td>" + (x.prefill || "-") + "</td><td class='ok'>" + (x.decode || "-") + "</td><td>" + (x.dflash2 || "-") + "</td><td>" + (x.thinking || "-") + "</td></tr>"
   )).join("");
 
   renderBottom();
@@ -2843,12 +2560,399 @@ function applySnapshot(d) {
 async function initApp() {
   $("loginView").classList.add("hide");
   $("appView").classList.remove("hide");
-  await Promise.all([refresh(), loadEndpointKeys()]);
+  await refresh();
   startStream();
 }
 
 (async () => {
   const r = await fetch("/api/panel/snapshot", { cache: "no-store" });
+  if (r.status === 401) { $("loginView").classList.remove("hide"); }
+  else { initApp(); }
+})();
+</script>
+</body>
+</html>
+"""
+
+
+MANAGER_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Endpoint API Keys 管理 · Colab LLM</title>
+<style>
+  :root, :root[data-theme="dark"] {
+    --bg:#090d14; --card:#111824; --card2:#161f2e; --bd:#223047;
+    --tx:#e6edf7; --mut:#8b9bb4; --acc:#38bdf8; --ok:#34d399; --warn:#fbbf24; --err:#f87171; --purp:#a78bfa;
+    --input-bg:#090d14; --badge-bg:#102a43; --badge-bd:#1e4976;
+    --badge-ok-bg:#064e3b; --badge-ok-bd:#047857;
+    --badge-purp-bg:#2e1065; --badge-purp-bd:#5b21b6;
+    --shadow:0 2px 10px rgba(0,0,0,.32);
+  }
+  :root[data-theme="light"] {
+    --bg:#f4f7fb; --card:#ffffff; --card2:#f8fafc; --bd:#dbe3ef;
+    --tx:#0f172a; --mut:#64748b; --acc:#0284c7; --ok:#059669; --warn:#d97706; --err:#dc2626; --purp:#7c3aed;
+    --input-bg:#ffffff; --badge-bg:#e0f2fe; --badge-bd:#bae6fd;
+    --badge-ok-bg:#d1fae5; --badge-ok-bd:#a7f3d0;
+    --badge-purp-bg:#ede9fe; --badge-purp-bd:#ddd6fe;
+    --shadow:0 1px 4px rgba(15,23,42,.06);
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; font-variant-numeric:tabular-nums; background:var(--bg); color:var(--tx); transition:background .2s,color .2s; }
+  .wrap { max-width:1240px; margin:0 auto; padding:20px; }
+  .top { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:16px; }
+  .title { font-size:19px; font-weight:700; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .badge { font-size:11.5px; padding:3px 9px; border-radius:999px; background:var(--badge-bg); color:var(--acc); border:1px solid var(--badge-bd); }
+  .badge-ok { background:var(--badge-ok-bg); color:var(--ok); border-color:var(--badge-ok-bd); }
+  .badge-purp { background:var(--badge-purp-bg); color:var(--purp); border-color:var(--badge-purp-bd); }
+  .badge-err { background:rgba(248,113,113,.14); color:var(--err); border-color:rgba(248,113,113,.35); }
+  .btn, select, input[type=text] { background:var(--card2); color:var(--tx); border:1px solid var(--bd); padding:7px 12px; border-radius:8px; font-size:12.5px; }
+  .btn { cursor:pointer; display:inline-flex; align-items:center; gap:5px; }
+  .btn:hover { border-color:var(--acc); }
+  .btn-pri { background:#0284c7; border-color:#0284c7; color:#fff; }
+  .btn-sm { padding:4px 9px; font-size:11.5px; border-radius:6px; }
+  .btn-danger { color:var(--err); border-color:rgba(248,113,113,.35); }
+  .card { background:var(--card); border:1px solid var(--bd); border-radius:12px; padding:16px 18px; box-shadow:var(--shadow); margin-bottom:14px; }
+  .card-hdr { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:10px; }
+  .card-title { font-size:14px; font-weight:700; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .sub { color:var(--mut); font-size:12px; line-height:1.5; }
+  .key-form { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-top:10px; }
+  .key-form input[type=text] { min-width:220px; flex:1; background:var(--input-bg); }
+  .key-code { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:12px; background:var(--card2); border:1px solid var(--bd); border-radius:6px; padding:3px 8px; }
+  .scroll { overflow:auto; max-height:420px; }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
+  th, td { text-align:left; padding:9px 10px; border-bottom:1px solid var(--bd); white-space:nowrap; }
+  th { color:var(--mut); font-weight:600; position:sticky; top:0; background:var(--card); }
+  .ops { display:flex; gap:6px; flex-wrap:wrap; }
+  .login-box { max-width:400px; margin:12vh auto; background:var(--card); border:1px solid var(--bd); border-radius:14px; padding:26px; }
+  input[type=password] { width:100%; padding:10px 12px; border-radius:8px; border:1px solid var(--bd); background:var(--input-bg); color:var(--tx); font-size:14px; margin:12px 0; }
+  .hide { display:none !important; }
+  .ok { color:var(--ok); } .warn { color:var(--warn); } .err { color:var(--err); } .acc { color:var(--acc); }
+</style>
+</head>
+<body>
+<div id="loginView" class="login-box hide">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+    <div style="font-size:18px;font-weight:700;">Endpoint API Keys 管理</div>
+    <select id="loginThemeSel" onchange="setThemeMode(this.value)" title="主题模式">
+      <option value="system">跟随系统</option>
+      <option value="light">亮色</option>
+      <option value="dark">暗色</option>
+    </select>
+  </div>
+  <div class="sub">请输入 Panel Admin Key 登录独立管理页面（Admin Key 严格禁止访问 /v1/*）</div>
+  <input id="tokInput" type="password" placeholder="sk-colab-..." onkeydown="if(event.key==='Enter')doLogin()">
+  <button class="btn btn-pri" style="width:100%;justify-content:center;padding:10px;" onclick="doLogin()">登录 Manager</button>
+  <div id="loginErr" class="sub err" style="margin-top:8px;"></div>
+</div>
+
+<div id="appView" class="wrap hide">
+  <div class="top">
+    <div class="title">
+      <span>Endpoint API Keys Manager</span>
+      <span class="badge badge-purp">Panel Admin Key 已隔离，禁止访问 /v1/*</span>
+      <span id="epKeyCount" class="badge">0 启用 / 0 总计</span>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      <select id="themeSel" onchange="setThemeMode(this.value)" title="主题模式">
+        <option value="system">跟随系统</option>
+        <option value="light">亮色</option>
+        <option value="dark">暗色</option>
+      </select>
+      <button class="btn" onclick="loadAll()">刷新</button>
+      <button class="btn" onclick="copyEndpointKeysConfig()">复制配置 JSON</button>
+      <a class="btn" href="/" style="text-decoration:none;">← 返回监控台</a>
+      <button class="btn" onclick="doLogout()">退出</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-hdr">
+      <div class="card-title">新增 Endpoint API Key</div>
+      <span id="epKeyMsg" class="sub"></span>
+    </div>
+    <div class="sub">为不同客户端（如 <b>claude-code</b>、<b>cherry-studio</b>、<b>测试账号</b>）创建独立 Key 并设置别名；主监控台推理明细与右下角 Tips 会实时显示该别名。实例重启后如需永久保留，请在本机执行 <code>node launcher.mjs sync-keys</code>。</div>
+    <div class="key-form">
+      <input id="newKeyName" type="text" placeholder="Key 别名（必填，如 claude-code / cherry-studio）" maxlength="64" onkeydown="if(event.key==='Enter')createEndpointKey()">
+      <input id="newKeyVal" type="text" placeholder="可选自定义 Key（留空自动生成 sk-ep-...）" onkeydown="if(event.key==='Enter')createEndpointKey()">
+      <button class="btn btn-pri" onclick="createEndpointKey()">+ 新增 Key</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-hdr">
+      <div class="card-title">已配置的 Endpoint Keys</div>
+      <span class="sub">修改别名、启用/禁用、轮换与删除均立即生效，无需重启模型</span>
+    </div>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>别名</th><th>Endpoint Key</th><th>状态</th><th>调用次数</th><th>最近调用</th><th>创建时间</th><th>操作</th></tr></thead>
+        <tbody id="epKeysBody"><tr><td colspan="7" class="sub">加载中...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-hdr">
+      <div class="card-title">最近 Endpoint 访问日志（按 Key 别名）</div>
+      <span id="accLogCount" class="badge">0 条</span>
+    </div>
+    <div class="scroll" style="max-height:300px;">
+      <table>
+        <thead><tr><th>时间</th><th>Key 别名</th><th>请求路径</th><th>状态</th><th>耗时</th></tr></thead>
+        <tbody id="accLogsBody"><tr><td colspan="5" class="sub">暂无访问记录</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let endpointKeys = [];
+const themeMedia = window.matchMedia("(prefers-color-scheme: dark)");
+
+function escHtml(s) {
+  const q = String.fromCharCode(34);
+  return String(s ?? "").replace(/[&<>"]/g, (c) => (c === q ? "&quot;" : ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c] || c)));
+}
+
+function applyTheme(mode) {
+  const resolved = mode === "system" ? (themeMedia.matches ? "dark" : "light") : mode;
+  document.documentElement.setAttribute("data-theme", resolved);
+  if ($("themeSel")) $("themeSel").value = mode;
+  if ($("loginThemeSel")) $("loginThemeSel").value = mode;
+}
+
+function setThemeMode(mode) {
+  const val = (mode === "light" || mode === "dark") ? mode : "system";
+  try { localStorage.setItem("colab_panel_theme", val); } catch (_) {}
+  applyTheme(val);
+}
+
+themeMedia.addEventListener("change", () => {
+  let saved = "system";
+  try { saved = localStorage.getItem("colab_panel_theme") || "system"; } catch (_) {}
+  if (saved === "system") applyTheme("system");
+});
+
+(function initTheme() {
+  let saved = "system";
+  try { saved = localStorage.getItem("colab_panel_theme") || "system"; } catch (_) {}
+  applyTheme(saved);
+})();
+
+function setMsg(msg, isErr) {
+  const el = $("epKeyMsg");
+  if (!el) return;
+  el.textContent = msg || "";
+  el.className = "sub " + (isErr ? "err" : "ok");
+}
+
+function fmtUtc(ts) {
+  if (!ts) return "--";
+  return String(ts).replace("T", " ").replace("Z", "");
+}
+
+function renderKeys() {
+  const body = $("epKeysBody"), cnt = $("epKeyCount");
+  if (!body || !cnt) return;
+  const enabledCnt = endpointKeys.filter((x) => x.enabled).length;
+  cnt.textContent = enabledCnt + " 启用 / " + endpointKeys.length + " 总计";
+  if (!endpointKeys.length) {
+    body.innerHTML = '<tr><td colspan="7" class="warn">暂无 Endpoint Key：当前 /v1/* 接口会拒绝所有请求（含 Panel Admin Key）。请先在上方新增 Key。</td></tr>';
+    return;
+  }
+  body.innerHTML = endpointKeys.map((k) => {
+    const qId = JSON.stringify(k.id).replace(/"/g, "&quot;");
+    const stBadge = k.enabled ? '<span class="badge badge-ok">启用</span>' : '<span class="badge badge-err">禁用</span>';
+    return "<tr>" +
+      "<td><strong>" + escHtml(k.name) + "</strong></td>" +
+      '<td><span class="key-code">' + escHtml(k.key) + '</span> ' +
+        '<button class="btn btn-sm" onclick="copyEndpointKey(' + qId + ')">复制</button></td>' +
+      "<td>" + stBadge + "</td>" +
+      "<td>" + (k.request_count || 0) + " 次</td>" +
+      "<td>" + escHtml(fmtUtc(k.last_used_at)) + "</td>" +
+      "<td>" + escHtml(fmtUtc(k.created_at)) + "</td>" +
+      '<td class="ops">' +
+        '<button class="btn btn-sm" onclick="renameEndpointKey(' + qId + ')">改别名</button>' +
+        '<button class="btn btn-sm" onclick="rotateEndpointKey(' + qId + ')">轮换</button>' +
+        '<button class="btn btn-sm" onclick="toggleEndpointKey(' + qId + "," + (!k.enabled) + ')">' + (k.enabled ? "禁用" : "启用") + "</button>" +
+        '<button class="btn btn-sm btn-danger" onclick="deleteEndpointKey(' + qId + ')">删除</button>' +
+      "</td>" +
+    "</tr>";
+  }).join("");
+}
+
+function renderAccessLogs(logs) {
+  const body = $("accLogsBody"), cnt = $("accLogCount");
+  if (!body || !cnt) return;
+  const list = Array.isArray(logs) ? logs : [];
+  cnt.textContent = list.length + " 条";
+  if (!list.length) {
+    body.innerHTML = '<tr><td colspan="5" class="sub">暂无 Endpoint 访问记录</td></tr>';
+    return;
+  }
+  body.innerHTML = list.map((x) => {
+    const st = Number(x.status || 200);
+    const stCls = st >= 400 ? "err" : "ok";
+    return "<tr>" +
+      "<td>" + escHtml(x.finished_hms || x.started_hms || "--") + "</td>" +
+      '<td class="acc"><strong>' + escHtml(x.key_alias || "-") + "</strong></td>" +
+      "<td><code>" + escHtml(x.path || "") + "</code></td>" +
+      '<td class="' + stCls + '">' + st + "</td>" +
+      "<td>" + (x.duration_ms != null ? (x.duration_ms + " ms") : "--") + "</td>" +
+    "</tr>";
+  }).join("");
+}
+
+async function loadAll() {
+  const [rk, rs] = await Promise.all([
+    fetch("/api/panel/keys", { cache: "no-store" }),
+    fetch("/api/panel/snapshot", { cache: "no-store" })
+  ]);
+  if (rk.status === 401 || rs.status === 401) {
+    $("appView").classList.add("hide");
+    $("loginView").classList.remove("hide");
+    return;
+  }
+  if (rk.ok) {
+    const dk = await rk.json();
+    endpointKeys = Array.isArray(dk.keys) ? dk.keys : [];
+    renderKeys();
+  }
+  if (rs.ok) {
+    const ds = await rs.json();
+    renderAccessLogs(ds.proxy_access_logs);
+  }
+}
+
+async function createEndpointKey() {
+  const nameEl = $("newKeyName"), valEl = $("newKeyVal");
+  const name = (nameEl?.value || "").trim();
+  const key = (valEl?.value || "").trim();
+  if (!name) { setMsg("请填写 Key 别名", true); return; }
+  setMsg("创建中...", false);
+  const r = await fetch("/api/panel/keys", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, key: key || undefined })
+  });
+  const d = await r.json();
+  if (!r.ok || !d.ok) { setMsg(d.error || ("HTTP " + r.status), true); return; }
+  if (nameEl) nameEl.value = "";
+  if (valEl) valEl.value = "";
+  setMsg("已创建 Key: " + (d.item?.name || ""), false);
+  await loadAll();
+}
+
+async function renameEndpointKey(id) {
+  const cur = endpointKeys.find((x) => x.id === id);
+  const nextName = window.prompt("输入新的 Key 别名:", cur?.name || "");
+  if (nextName === null) return;
+  const trimmed = nextName.trim();
+  if (!trimmed) { setMsg("别名不能为空", true); return; }
+  const r = await fetch("/api/panel/keys/" + encodeURIComponent(id), {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: trimmed })
+  });
+  const d = await r.json();
+  if (!r.ok || !d.ok) { setMsg(d.error || ("HTTP " + r.status), true); return; }
+  setMsg("已更新别名", false);
+  await loadAll();
+}
+
+async function rotateEndpointKey(id) {
+  if (!window.confirm("确定轮换该 Endpoint Key？轮换后旧密钥立即失效。")) return;
+  const r = await fetch("/api/panel/keys/" + encodeURIComponent(id), {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ rotate: true })
+  });
+  const d = await r.json();
+  if (!r.ok || !d.ok) { setMsg(d.error || ("HTTP " + r.status), true); return; }
+  setMsg("密钥已轮换并立即生效", false);
+  await loadAll();
+}
+
+async function toggleEndpointKey(id, enabled) {
+  const r = await fetch("/api/panel/keys/" + encodeURIComponent(id), {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled: !!enabled })
+  });
+  const d = await r.json();
+  if (!r.ok || !d.ok) { setMsg(d.error || ("HTTP " + r.status), true); return; }
+  setMsg(enabled ? "已启用 Key" : "已禁用 Key", false);
+  await loadAll();
+}
+
+async function deleteEndpointKey(id) {
+  const cur = endpointKeys.find((x) => x.id === id);
+  if (!window.confirm("确定删除 Endpoint Key [" + (cur?.name || id) + "]？删除后立即失效。")) return;
+  const r = await fetch("/api/panel/keys/" + encodeURIComponent(id), { method: "DELETE" });
+  const d = await r.json();
+  if (!r.ok || !d.ok) { setMsg(d.error || ("HTTP " + r.status), true); return; }
+  setMsg("已删除 Key", false);
+  await loadAll();
+}
+
+async function copyEndpointKey(id) {
+  const cur = endpointKeys.find((x) => x.id === id);
+  if (!cur) return;
+  try {
+    await navigator.clipboard.writeText(cur.key);
+    setMsg("已复制 Key: " + cur.name, false);
+  } catch (_) {
+    window.prompt("请手动复制 Endpoint Key:", cur.key);
+  }
+}
+
+async function copyEndpointKeysConfig() {
+  const payload = JSON.stringify({
+    endpoint_keys: endpointKeys.map((k) => ({
+      id: k.id,
+      name: k.name,
+      key: k.key,
+      enabled: !!k.enabled,
+      created_at: k.created_at
+    }))
+  }, null, 2);
+  try {
+    await navigator.clipboard.writeText(payload);
+    setMsg("已复制 config.local.json 片段", false);
+  } catch (_) {
+    window.prompt("复制以下 JSON 到 config.local.json:", payload);
+  }
+}
+
+async function doLogin() {
+  $("loginErr").textContent = "";
+  const r = await fetch("/api/panel/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token: $("tokInput").value.trim() })
+  });
+  if (!r.ok) { $("loginErr").textContent = "Panel Admin Key 不正确"; return; }
+  $("tokInput").value = "";
+  initApp();
+}
+
+async function doLogout() {
+  await fetch("/api/panel/logout", { method: "POST" });
+  $("appView").classList.add("hide");
+  $("loginView").classList.remove("hide");
+}
+
+async function initApp() {
+  $("loginView").classList.add("hide");
+  $("appView").classList.remove("hide");
+  await loadAll();
+}
+
+(async () => {
+  const r = await fetch("/api/panel/keys", { cache: "no-store" });
   if (r.status === 401) { $("loginView").classList.remove("hide"); }
   else { initApp(); }
 })();
@@ -2929,10 +3033,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
             return True
         return False
 
-    def _is_endpoint_authorized(self):
+    def _authenticate_endpoint(self):
         # Strictly forbid Panel Admin Key and Panel Session Cookies on /v1/* and /props.
         tok = self._extract_request_key()
-        return KEY_STORE.authenticate(tok) is not None
+        return KEY_STORE.authenticate(tok)
 
     def _read_json_body(self):
         length = int(self.headers.get("Content-Length") or 0)
@@ -2960,6 +3064,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
         if self.command == "GET" and path_only in ("/", "/panel"):
             self._send_html(200, PANEL_HTML)
+            return
+
+        if self.command == "GET" and path_only in ("/manager", "/keys"):
+            self._send_html(200, MANAGER_HTML)
             return
 
         if self.command == "POST" and path_only == "/api/panel/login":
@@ -3045,6 +3153,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 "stream": False,
             }, ensure_ascii=False).encode("utf-8")
             norm_body = normalize_payload(test_payload, "/v1/chat/completions")
+            trace_seq = REQUEST_TRACKER.begin("panel_quick_test", "面板测速", "/api/panel/quick-test")
+            trace_status = 502
             conn = http.client.HTTPConnection("127.0.0.1", BACKEND_PORT, timeout=180)
             try:
                 conn.request(
@@ -3054,6 +3164,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     headers={"Content-Type": "application/json", "Content-Length": str(len(norm_body))},
                 )
                 resp = conn.getresponse()
+                trace_status = resp.status
                 raw_resp = resp.read()
                 rewritten = rewrite_response_json("/v1/chat/completions", raw_resp)
                 self.send_response(resp.status, resp.reason)
@@ -3066,6 +3177,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self._send_json(502, {"ok": False, "error": str(exc)})
             finally:
+                REQUEST_TRACKER.finish(trace_seq, trace_status)
                 conn.close()
             return
 
@@ -3101,9 +3213,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return
 
-        if (path_only == "/v1" or path_only.startswith("/v1/") or path_only == "/props") and not self._is_endpoint_authorized():
-            self._send_json(401, {"error": {"code": 401, "message": "Invalid Endpoint API Key"}})
-            return
+        auth_key = None
+        if path_only == "/v1" or path_only.startswith("/v1/") or path_only == "/props":
+            auth_key = self._authenticate_endpoint()
+            if auth_key is None:
+                self._send_json(401, {"error": {"code": 401, "message": "Invalid Endpoint API Key"}})
+                return
 
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length > 0 else b""
@@ -3122,10 +3237,13 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if body or self.command in ("POST", "PUT", "PATCH"):
             fwd_headers["Content-Length"] = str(len(body))
 
+        trace_seq = REQUEST_TRACKER.begin(auth_key["id"], auth_key["name"], path_only) if (auth_key and path_only in TARGET_PATHS) else 0
+        trace_status = 502
         conn = http.client.HTTPConnection("127.0.0.1", BACKEND_PORT, timeout=600)
         try:
             conn.request(self.command, self.path, body=body if body else None, headers=fwd_headers)
             resp = conn.getresponse()
+            trace_status = resp.status
 
             self.send_response(resp.status, resp.reason)
             resp_ctype = (resp.getheader("Content-Type") or "").lower()
@@ -3158,6 +3276,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     self.wfile.write(data)
                     self.wfile.flush()
         finally:
+            REQUEST_TRACKER.finish(trace_seq, trace_status)
             conn.close()
 
     def do_GET(self):
