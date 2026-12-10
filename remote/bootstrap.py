@@ -25,6 +25,7 @@ LLAMA_ROOT = Path("/opt/llama.cpp")
 INFERNIX_ROOT = Path("/opt/Infernix")
 MODEL_ROOT = Path("/content/models")
 SERVER_LOG = Path("/tmp/llm_server.log")
+BACKEND_SPEC_PATH = Path("/tmp/llm_backend_spec.json")
 PROXY_SCRIPT = Path("/tmp/colab_llm_proxy.py")
 PROXY_LOG = Path("/tmp/llm_proxy.log")
 TUNNEL_LOG = Path("/tmp/llm_tunnel.log")
@@ -309,6 +310,12 @@ def probe_llama_flags(llama_bin: Path, lib_dir: Path) -> str:
     return (res.stdout or "") + "\n" + (res.stderr or "")
 
 
+def write_backend_spec(cmd: list[str], env: dict[str, str]) -> None:
+    temp_path = BACKEND_SPEC_PATH.with_suffix(".tmp")
+    temp_path.write_text(json.dumps({"cmd": cmd, "ld_library_path": env.get("LD_LIBRARY_PATH", "")}), encoding="utf-8")
+    temp_path.replace(BACKEND_SPEC_PATH)
+
+
 def start_llama_server(cfg: dict[str, Any], files: list[dict[str, Any]], cuda_ver: str, vram_mb: int, backend_port: int) -> tuple[subprocess.Popen[str], dict[str, Any]]:
     ensure_pip_package("huggingface_hub")
     llama_bin, lib_dir = install_llama_cpp(cuda_ver)
@@ -382,6 +389,7 @@ def start_llama_server(cfg: dict[str, Any], files: list[dict[str, Any]], cuda_ve
     env["LD_LIBRARY_PATH"] = f"{lib_dir}:{env.get('LD_LIBRARY_PATH', '')}"
 
     log(f"Starting llama-server (ctx={ctx_size}, kv={kv_type}, multimodal={bool(mmproj_path)})...")
+    write_backend_spec(cmd, env)
     log_f = open(SERVER_LOG, "w", encoding="utf-8")
     proc = subprocess.Popen(
         cmd,
@@ -621,6 +629,7 @@ def start_infernix_server(cfg: dict[str, Any], files: list[dict[str, Any]], back
     env["LD_LIBRARY_PATH"] = f"{cuda_root / 'lib64'}:{env.get('LD_LIBRARY_PATH', '')}"
 
     log(f"Starting infernix-serve (kv={kv_dtype}, kv_cap={kv_cap}, spec={spec_mode}, ctx={max_ctx}, conc={max_conc}, vision={use_vision}, loop={bool(loop_adapter_path)}, loop_passes={loop_passes})...")
+    write_backend_spec(cmd, env)
     log_f = open(SERVER_LOG, "w", encoding="utf-8")
     proc = subprocess.Popen(
         cmd,
@@ -664,6 +673,7 @@ def start_vllm_server(cfg: dict[str, Any], backend_port: int) -> tuple[subproces
         env["HF_TOKEN"] = cfg["hf_token"]
 
     log(f"Starting vLLM server for {repo_id} (max_model_len={ctx_size})...")
+    write_backend_spec(cmd, env)
     log_f = open(SERVER_LOG, "w", encoding="utf-8")
     proc = subprocess.Popen(
         cmd,
@@ -838,11 +848,13 @@ import posixpath
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -857,6 +869,11 @@ BACKEND_MODEL = os.environ.get("COLAB_PROXY_BACKEND_MODEL", "").strip()
 ENDPOINT_KEYS_PATH = Path(os.environ.get("COLAB_PROXY_ENDPOINT_KEYS_PATH", "/content/endpoint_keys.json"))
 ENDPOINT_KEYS_SEED_RAW = os.environ.get("COLAB_PROXY_ENDPOINT_KEYS_SEED", "")
 SERVER_LOG_PATH = Path(os.environ.get("COLAB_PROXY_SERVER_LOG_PATH", "/tmp/llm_server.log"))
+BACKEND_SPEC_PATH = Path(os.environ.get("COLAB_PROXY_BACKEND_SPEC_PATH", "/tmp/llm_backend_spec.json"))
+MAX_IMAGES = int(os.environ.get("COLAB_PROXY_MAX_IMAGES", "2"))
+WATCHDOG_ENABLED = os.environ.get("COLAB_PROXY_WATCHDOG", "1") != "0"
+BACKEND_RESTARTING = False
+BACKEND_RESTART_COUNT = 0
 SESSION_COOKIE_NAME = "colab_panel_auth"
 SESSION_TOKEN = (
     hmac.new(API_KEY.encode("utf-8"), b"colab-panel-session", hashlib.sha256).hexdigest()
@@ -1157,15 +1174,39 @@ def map_effort(val):
     return EFFORT_MAP.get(val.strip().lower(), "low")
 
 
-def normalize_payload(raw_bytes, path_only=""):
+def prune_old_media(data, path_only):
+    is_responses = path_only == "/v1/responses"
+    if path_only not in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+        return False, False
+    messages = data.get("input" if is_responses else "messages")
+    refs = []
+    if isinstance(messages, list):
+        for message in messages:
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, list):
+                continue
+            for index, block in enumerate(content):
+                if isinstance(block, dict) and block.get("type") in ("image_url", "input_image", "image"):
+                    refs.append((content, index))
+    changed = MAX_IMAGES > 0 and len(refs) > MAX_IMAGES
+    if changed:
+        for content, index in refs[:-MAX_IMAGES]:
+            content[index] = {
+                "type": "input_text" if is_responses else "text",
+                "text": "[历史图片已自动省略以保护 GPU 稳定性]",
+            }
+    return changed, bool(refs)
+
+
+def normalize_payload_with_meta(raw_bytes, path_only=""):
     try:
         data = json.loads(raw_bytes.decode("utf-8"))
     except Exception:
-        return raw_bytes
+        return raw_bytes, False
     if not isinstance(data, dict):
-        return raw_bytes
+        return raw_bytes, False
 
-    changed = False
+    changed, has_media = prune_old_media(data, path_only)
     raw_effort = None
     if isinstance(data.get("reasoning"), dict) and "effort" in data["reasoning"]:
         raw_effort = data["reasoning"]["effort"]
@@ -1208,8 +1249,106 @@ def normalize_payload(raw_bytes, path_only=""):
             changed = True
 
     if not changed:
-        return raw_bytes
-    return json.dumps(data, ensure_ascii=False).encode("utf-8")
+        return raw_bytes, has_media
+    return json.dumps(data, ensure_ascii=False).encode("utf-8"), has_media
+
+
+def normalize_payload(raw_bytes, path_only=""):
+    return normalize_payload_with_meta(raw_bytes, path_only)[0]
+
+
+class MediaConcurrencyGate:
+    def __init__(self):
+        self.condition = threading.Condition()
+        self.active_text = 0
+        self.active_media = False
+        self.waiting_media = 0
+
+    @contextmanager
+    def hold(self, is_media):
+        with self.condition:
+            if is_media:
+                self.waiting_media += 1
+                try:
+                    while self.active_text or self.active_media:
+                        self.condition.wait()
+                    self.active_media = True
+                finally:
+                    self.waiting_media -= 1
+                    self.condition.notify_all()
+            else:
+                while self.active_media or self.waiting_media:
+                    self.condition.wait()
+                self.active_text += 1
+        try:
+            yield
+        finally:
+            with self.condition:
+                if is_media:
+                    self.active_media = False
+                else:
+                    self.active_text -= 1
+                self.condition.notify_all()
+
+
+MEDIA_GATE = MediaConcurrencyGate()
+
+
+def backend_watchdog_loop():
+    global BACKEND_RESTARTING, BACKEND_RESTART_COUNT
+    failures = 0
+    last_restart = float("-inf")
+    restart_proc = None
+    while True:
+        time.sleep(5)
+        try:
+            with socket.create_connection(("127.0.0.1", BACKEND_PORT), timeout=2):
+                pass
+            failures = 0
+            continue
+        except OSError:
+            failures += 1
+        if failures < 2 or time.monotonic() - last_restart < 30:
+            continue
+        # A slow child must not be duplicated on the GPU after the readiness timeout.
+        if restart_proc is not None and restart_proc.poll() is None:
+            continue
+        last_restart = time.monotonic()
+        BACKEND_RESTARTING = True
+        try:
+            spec = json.loads(BACKEND_SPEC_PATH.read_text(encoding="utf-8"))
+            env = os.environ.copy()
+            env["LD_LIBRARY_PATH"] = spec["ld_library_path"]
+            with SERVER_LOG_PATH.open("a", encoding="utf-8") as log_f:
+                restart_proc = subprocess.Popen(
+                    spec["cmd"], stdin=subprocess.DEVNULL, stdout=log_f,
+                    stderr=subprocess.STDOUT, env=env, start_new_session=True,
+                )
+            BACKEND_RESTART_COUNT += 1
+            print(f"[watchdog] Restarting backend (attempt {BACKEND_RESTART_COUNT})", flush=True)
+            deadline = time.monotonic() + 180
+            while time.monotonic() < deadline:
+                if restart_proc.poll() is not None:
+                    raise RuntimeError(f"Backend exited with code {restart_proc.returncode}")
+                conn = http.client.HTTPConnection("127.0.0.1", BACKEND_PORT, timeout=2)
+                try:
+                    conn.request("GET", "/v1/models", headers={"Authorization": f"Bearer {API_KEY}"})
+                    resp = conn.getresponse()
+                    if resp.status == 200:
+                        failures = 0
+                        print("[watchdog] Backend ready", flush=True)
+                        break
+                except (OSError, http.client.HTTPException):
+                    pass  # The backend may not listen until model loading finishes.
+                finally:
+                    conn.close()
+                time.sleep(2)
+            else:
+                raise TimeoutError("Backend did not become ready within 180s")
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+            print(f"[watchdog] Backend recovery failed: {exc}", file=sys.stderr, flush=True)
+        finally:
+            BACKEND_RESTARTING = False
 
 
 def rewrite_response_json(path_only, raw_bytes):
@@ -3055,7 +3194,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if not path_only.startswith("/"):
             path_only = "/" + path_only
         if self.command == "GET" and path_only == "/__proxy_health":
-            self._send_json(200, {"ok": True, "proxy": "colab-effort-proxy", "admin_key_isolated": True})
+            self._send_json(200, {
+                "ok": True, "proxy": "colab-effort-proxy", "admin_key_isolated": True,
+                "backend_restarting": BACKEND_RESTARTING, "backend_restart_count": BACKEND_RESTART_COUNT,
+            })
             return
 
         if path_only == "/metrics":
@@ -3225,8 +3367,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self._body_consumed = True
 
         ctype = (self.headers.get("Content-Type") or "").lower()
+        has_media = False
         if self.command == "POST" and path_only in TARGET_PATHS and "application/json" in ctype and body:
-            body = normalize_payload(body, path_only)
+            body, has_media = normalize_payload_with_meta(body, path_only)
 
         fwd_headers = {}
         for k, v in self.headers.items():
@@ -3241,40 +3384,49 @@ class ProxyHandler(BaseHTTPRequestHandler):
         trace_status = 502
         conn = http.client.HTTPConnection("127.0.0.1", BACKEND_PORT, timeout=600)
         try:
-            conn.request(self.command, self.path, body=body if body else None, headers=fwd_headers)
-            resp = conn.getresponse()
-            trace_status = resp.status
+            with MEDIA_GATE.hold(has_media) if path_only in TARGET_PATHS else nullcontext():
+                try:
+                    conn.request(self.command, self.path, body=body if body else None, headers=fwd_headers)
+                    resp = conn.getresponse()
+                except (OSError, http.client.HTTPException):
+                    trace_status = 503
+                    self._send_json(503, {"error": {
+                        "code": 503, "type": "backend_unavailable",
+                        "message": "Inference backend is temporarily unavailable",
+                    }})
+                    return
+                trace_status = resp.status
 
-            self.send_response(resp.status, resp.reason)
-            resp_ctype = (resp.getheader("Content-Type") or "").lower()
-            is_stream = "text/event-stream" in resp_ctype or resp.getheader("Content-Length") is None
+                self.send_response(resp.status, resp.reason)
+                resp_ctype = (resp.getheader("Content-Type") or "").lower()
+                is_stream = "text/event-stream" in resp_ctype or resp.getheader("Content-Length") is None
 
-            for k, v in resp.getheaders():
-                kl = k.lower()
-                if kl in HOP_HEADERS or kl == "content-length":
-                    continue
-                self.send_header(k, v)
+                for k, v in resp.getheaders():
+                    kl = k.lower()
+                    if kl in HOP_HEADERS or kl == "content-length":
+                        continue
+                    self.send_header(k, v)
 
-            if is_stream:
-                self.send_header("Transfer-Encoding", "chunked")
-                self.end_headers()
-                while True:
-                    chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(4096)
-                    if not chunk:
-                        break
-                    self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                if is_stream:
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    while True:
+                        chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(4096)
+                        if not chunk:
+                            break
+                        self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                        self.wfile.flush()
+                    self.wfile.write(b"0\r\n\r\n")
                     self.wfile.flush()
-                self.wfile.write(b"0\r\n\r\n")
-                self.wfile.flush()
-            else:
-                data = resp.read()
-                if path_only.startswith("/v1/") and "application/json" in resp_ctype:
-                    data = rewrite_response_json(path_only, data)
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                if data:
-                    self.wfile.write(data)
-                    self.wfile.flush()
+                else:
+                    data = resp.read()
+                    if path_only.startswith("/v1/") and "application/json" in resp_ctype:
+                        data = rewrite_response_json(path_only, data)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    if data:
+                        self.wfile.write(data)
+                        self.wfile.flush()
         finally:
             REQUEST_TRACKER.finish(trace_seq, trace_status)
             conn.close()
@@ -3296,6 +3448,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    if WATCHDOG_ENABLED and BACKEND_SPEC_PATH.exists():
+        threading.Thread(target=backend_watchdog_loop, daemon=True).start()
     server = ReusableThreadingHTTPServer(("127.0.0.1", LISTEN_PORT), ProxyHandler)
     server.serve_forever()
 '''
