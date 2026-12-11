@@ -1975,7 +1975,7 @@ PANEL_HTML = """<!doctype html>
   * { box-sizing:border-box; }
   body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; font-variant-numeric:tabular-nums; background:var(--bg); color:var(--tx); transition:background .2s,color .2s; }
   .wrap { max-width:1380px; margin:0 auto; padding:18px; }
-  .top { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:14px; }
+  .top { display:flex; flex-direction:column; align-items:flex-start; gap:9px; margin-bottom:12px; }
   .title { font-size:19px; font-weight:700; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
   .dot { width:9px; height:9px; border-radius:50%; background:var(--ok); box-shadow:0 0 8px var(--ok); display:inline-block; }
   .badge { font-size:11.5px; padding:3px 9px; border-radius:999px; background:var(--badge-bg); color:var(--acc); border:1px solid var(--badge-bd); }
@@ -2020,6 +2020,7 @@ PANEL_HTML = """<!doctype html>
   .kpi-cell .v { font-size:18px; font-weight:700; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; line-height:1.25; }
   .kpi-cell .d { color:var(--mut); font-size:11.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .loop-strip { background:var(--card); border:1px solid var(--bd); border-radius:10px; padding:8px 14px; margin-bottom:12px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; font-size:12px; box-shadow:var(--shadow); }
+  .links-bar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
   .loop-strip.on { border-color:var(--badge-bd); background:linear-gradient(90deg,var(--card),var(--active-bg)); }
   .loop-strip-l { display:flex; align-items:center; gap:8px; flex-wrap:wrap; min-width:0; }
   .loop-strip-r { display:flex; align-items:center; gap:6px; flex-wrap:wrap; color:var(--mut); font-size:11.5px; }
@@ -2091,13 +2092,16 @@ PANEL_HTML = """<!doctype html>
       <span class="dot" id="liveDot"></span>
       <span>Colab LLM 实时推理监控台</span>
       <span id="mAlias" class="badge">Qwen4-35B-A3B</span>
-      <a id="mHfLink" class="badge" href="#" target="_blank" rel="noopener noreferrer" style="text-decoration:none;display:none;" title="打开 Hugging Face 模型仓库">HF --</a>
       <span id="mEngine" class="badge badge-purp">infernix</span>
       <span id="mSpecBadge" class="badge">KV --</span>
       <span id="mLoopBadge" class="badge">Loop --</span>
       <span id="mConc" class="badge badge-ok">0 / 8 并发</span>
       <span id="mUptime" class="badge">Uptime --</span>
       <span id="streamStat" class="badge">连接中...</span>
+    </div>
+    <div class="links-bar">
+      <a id="mHfLink" class="badge" href="#" target="_blank" rel="noopener noreferrer" style="text-decoration:none;display:none;" title="打开 Hugging Face 模型仓库">HF --</a>
+      <a class="badge" href="https://github.com/luodaoyi/Colab-qwen4-35b-a3b" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">↗ GitHub 仓库</a>
     </div>
     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
       <select id="themeSel" onchange="setThemeMode(this.value)" title="主题模式">
@@ -2111,7 +2115,6 @@ PANEL_HTML = """<!doctype html>
         <option value="3000">3s 推送</option>
         <option value="5000">5s 推送</option>
       </select>
-      <a class="btn" href="https://github.com/luodaoyi/Colab-qwen4-35b-a3b" target="_blank" rel="noopener noreferrer" style="text-decoration:none;border-color:var(--acc);color:var(--acc);">↗ GitHub 仓库</a>
       <a class="btn" href="/manager" style="text-decoration:none;">Key 管理</a>
       <button id="benchBtn" class="btn btn-pri" onclick="runQuickTest()">一键测速</button>
       <button id="pauseBtn" class="btn" onclick="togglePause()">暂停</button>
@@ -2824,7 +2827,6 @@ MANAGER_HTML = """<!doctype html>
       </select>
       <button class="btn" onclick="loadAll()">刷新</button>
       <button class="btn" onclick="copyEndpointKeysConfig()">复制配置 JSON</button>
-      <a class="btn" href="https://github.com/luodaoyi/Colab-qwen4-35b-a3b" target="_blank" rel="noopener noreferrer" style="text-decoration:none;border-color:var(--acc);color:var(--acc);">↗ GitHub 仓库</a>
       <a class="btn" href="/" style="text-decoration:none;">← 返回监控台</a>
       <button class="btn" onclick="doLogout()">退出</button>
     </div>
