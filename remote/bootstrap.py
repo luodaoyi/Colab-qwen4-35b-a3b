@@ -866,6 +866,10 @@ API_KEY = os.environ.get("COLAB_PROXY_API_KEY", "")
 BACKEND_ENGINE = os.environ.get("COLAB_PROXY_ENGINE", "llama.cpp")
 MODEL_ALIAS = os.environ.get("COLAB_PROXY_MODEL_ALIAS", "").strip()
 BACKEND_MODEL = os.environ.get("COLAB_PROXY_BACKEND_MODEL", "").strip()
+MODEL_REPO = os.environ.get("COLAB_PROXY_MODEL_REPO", "").strip()
+LOOP_REPO = os.environ.get("COLAB_PROXY_LOOP_REPO", "").strip()
+MODEL_HF_URL = f"https://huggingface.co/{MODEL_REPO}" if MODEL_REPO else ""
+LOOP_HF_URL = f"https://huggingface.co/{LOOP_REPO}" if LOOP_REPO else ""
 ENDPOINT_KEYS_PATH = Path(os.environ.get("COLAB_PROXY_ENDPOINT_KEYS_PATH", "/content/endpoint_keys.json"))
 ENDPOINT_KEYS_SEED_RAW = os.environ.get("COLAB_PROXY_ENDPOINT_KEYS_SEED", "")
 SERVER_LOG_PATH = Path(os.environ.get("COLAB_PROXY_SERVER_LOG_PATH", "/tmp/llm_server.log"))
@@ -1702,6 +1706,10 @@ def collect_snapshot():
         "engine": BACKEND_ENGINE,
         "model_alias": MODEL_ALIAS or BACKEND_MODEL,
         "backend_model": BACKEND_MODEL,
+        "model_repo": MODEL_REPO,
+        "model_hf_url": MODEL_HF_URL,
+        "loop_repo": LOOP_REPO,
+        "loop_hf_url": LOOP_HF_URL,
         "ctx_capacity": "",
         "vram_detail": "",
         "prefix_cache": "",
@@ -1709,6 +1717,7 @@ def collect_snapshot():
             "enabled": False,
             "adapter": "",
             "file": "",
+            "hf_url": LOOP_HF_URL,
             "passes": 1,
             "max_trained_passes": None,
             "layers": "",
@@ -2073,6 +2082,7 @@ PANEL_HTML = """<!doctype html>
   <input id="tokInput" type="password" placeholder="sk-colab-..." onkeydown="if(event.key==='Enter')doLogin()">
   <button class="btn btn-pri" style="width:100%;padding:10px;" onclick="doLogin()">登录面板</button>
   <div id="loginErr" class="sub err"></div>
+  <div style="margin-top:14px;text-align:center;font-size:12px;"><a href="https://github.com/luodaoyi/Colab-qwen4-35b-a3b" target="_blank" rel="noopener noreferrer" style="color:var(--mut);text-decoration:none;">GitHub: luodaoyi/Colab-qwen4-35b-a3b</a></div>
 </div>
 
 <div id="appView" class="wrap hide">
@@ -2081,6 +2091,7 @@ PANEL_HTML = """<!doctype html>
       <span class="dot" id="liveDot"></span>
       <span>Colab LLM 实时推理监控台</span>
       <span id="mAlias" class="badge">Qwen4-35B-A3B</span>
+      <a id="mHfLink" class="badge" href="#" target="_blank" rel="noopener noreferrer" style="text-decoration:none;display:none;" title="打开 Hugging Face 模型仓库">HF --</a>
       <span id="mEngine" class="badge badge-purp">infernix</span>
       <span id="mSpecBadge" class="badge">KV --</span>
       <span id="mLoopBadge" class="badge">Loop --</span>
@@ -2100,6 +2111,7 @@ PANEL_HTML = """<!doctype html>
         <option value="3000">3s 推送</option>
         <option value="5000">5s 推送</option>
       </select>
+      <a class="btn" href="https://github.com/luodaoyi/Colab-qwen4-35b-a3b" target="_blank" rel="noopener noreferrer" style="text-decoration:none;border-color:var(--acc);color:var(--acc);">↗ GitHub 仓库</a>
       <a class="btn" href="/manager" style="text-decoration:none;">Key 管理</a>
       <button id="benchBtn" class="btn btn-pri" onclick="runQuickTest()">一键测速</button>
       <button id="pauseBtn" class="btn" onclick="togglePause()">暂停</button>
@@ -2282,7 +2294,7 @@ function renderLoopStatus(d) {
     }
     if (strip) strip.classList.add("on");
     if (title) title.textContent = "Loop 外挂已加载: " + adapterName + " (" + fileName + ")";
-    if (meta) meta.innerHTML = "<b>T=" + passes + " passes</b> · Layers " + escHtml(layers) + (lp.max_trained_passes ? (" (训练上限 T=" + lp.max_trained_passes + ")") : "") + " · " + escHtml(vramTxt) + (lp.prompt_split ? " · PromptSplit" : "");
+    if (meta) meta.innerHTML = "<b>T=" + passes + " passes</b> · Layers " + escHtml(layers) + (lp.max_trained_passes ? (" (训练上限 T=" + lp.max_trained_passes + ")") : "") + " · " + escHtml(vramTxt) + (lp.prompt_split ? " · PromptSplit" : "") + (d?.engine?.loop_hf_url ? (' · <a href="' + escHtml(d.engine.loop_hf_url) + '" target="_blank" rel="noopener noreferrer" style="color:var(--acc);text-decoration:none;">HF: ' + escHtml(d.engine.loop_repo || "Loop Repo") + ' ↗</a>') : "");
     if (right) right.textContent = running > 0 ? ("⚡ Loop 运行中 (" + running + " 路推理)") : "✅ 已挂载就绪 · 等待请求";
   } else {
     if (badge) {
@@ -2553,6 +2565,16 @@ function applySnapshot(d) {
   const g = d.prom_metrics?.gauges || {};
 
   $("mAlias").textContent = d.engine?.model_alias || "Qwen4-35B-A3B";
+  const hfEl = $("mHfLink");
+  if (hfEl) {
+    if (d.engine?.model_hf_url) {
+      hfEl.href = d.engine.model_hf_url;
+      hfEl.textContent = "HF: " + (d.engine.model_repo || "Hugging Face") + " ↗";
+      hfEl.style.display = "inline-flex";
+    } else {
+      hfEl.style.display = "none";
+    }
+  }
   $("mEngine").textContent = d.engine?.engine || "infernix";
   const an = d.analytics || {};
   const mi = an.model_info || {};
@@ -2784,6 +2806,7 @@ MANAGER_HTML = """<!doctype html>
   <input id="tokInput" type="password" placeholder="sk-colab-..." onkeydown="if(event.key==='Enter')doLogin()">
   <button class="btn btn-pri" style="width:100%;justify-content:center;padding:10px;" onclick="doLogin()">登录 Manager</button>
   <div id="loginErr" class="sub err" style="margin-top:8px;"></div>
+  <div style="margin-top:14px;text-align:center;font-size:12px;"><a href="https://github.com/luodaoyi/Colab-qwen4-35b-a3b" target="_blank" rel="noopener noreferrer" style="color:var(--mut);text-decoration:none;">GitHub: luodaoyi/Colab-qwen4-35b-a3b</a></div>
 </div>
 
 <div id="appView" class="wrap hide">
@@ -2801,8 +2824,21 @@ MANAGER_HTML = """<!doctype html>
       </select>
       <button class="btn" onclick="loadAll()">刷新</button>
       <button class="btn" onclick="copyEndpointKeysConfig()">复制配置 JSON</button>
+      <a class="btn" href="https://github.com/luodaoyi/Colab-qwen4-35b-a3b" target="_blank" rel="noopener noreferrer" style="text-decoration:none;border-color:var(--acc);color:var(--acc);">↗ GitHub 仓库</a>
       <a class="btn" href="/" style="text-decoration:none;">← 返回监控台</a>
       <button class="btn" onclick="doLogout()">退出</button>
+    </div>
+  </div>
+
+  <div class="card" style="padding:11px 16px;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12.5px;">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span class="sub">当前模型:</span>
+        <strong id="mgrModelAlias">--</strong>
+        <a id="mgrHfLink" class="badge" href="#" target="_blank" rel="noopener noreferrer" style="text-decoration:none;display:none;">HF --</a>
+        <a id="mgrLoopLink" class="badge badge-purp" href="#" target="_blank" rel="noopener noreferrer" style="text-decoration:none;display:none;">Loop --</a>
+      </div>
+      <a href="https://github.com/luodaoyi/Colab-qwen4-35b-a3b" target="_blank" rel="noopener noreferrer" style="color:var(--acc);text-decoration:none;font-size:12px;">GitHub: luodaoyi/Colab-qwen4-35b-a3b ↗</a>
     </div>
   </div>
 
@@ -2962,6 +2998,27 @@ async function loadAll() {
   }
   if (rs.ok) {
     const ds = await rs.json();
+    if ($("mgrModelAlias")) $("mgrModelAlias").textContent = ds.engine?.model_alias || "--";
+    const hfEl = $("mgrHfLink");
+    if (hfEl) {
+      if (ds.engine?.model_hf_url) {
+        hfEl.href = ds.engine.model_hf_url;
+        hfEl.textContent = "HF 模型: " + (ds.engine.model_repo || "Hugging Face") + " ↗";
+        hfEl.style.display = "inline-flex";
+      } else {
+        hfEl.style.display = "none";
+      }
+    }
+    const lpEl = $("mgrLoopLink");
+    if (lpEl) {
+      if (ds.engine?.loop?.enabled && ds.engine?.loop_hf_url) {
+        lpEl.href = ds.engine.loop_hf_url;
+        lpEl.textContent = "HF Loop: " + (ds.engine.loop_repo || "Looped Adapter") + " ↗";
+        lpEl.style.display = "inline-flex";
+      } else {
+        lpEl.style.display = "none";
+      }
+    }
     renderAccessLogs(ds.proxy_access_logs);
   }
 }
@@ -3480,6 +3537,8 @@ def start_effort_proxy(
     model_alias: str,
     backend_model: str,
     endpoint_keys: list[dict[str, Any]] | None = None,
+    model_repo: str = "",
+    loop_repo: str = "",
 ) -> subprocess.Popen[str]:
     PROXY_SCRIPT.write_text(PROXY_SOURCE, encoding="utf-8")
     PROXY_SCRIPT.chmod(0o755)
@@ -3489,6 +3548,8 @@ def start_effort_proxy(
     env["COLAB_PROXY_ENGINE"] = engine
     env["COLAB_PROXY_MODEL_ALIAS"] = model_alias
     env["COLAB_PROXY_BACKEND_MODEL"] = backend_model
+    env["COLAB_PROXY_MODEL_REPO"] = model_repo
+    env["COLAB_PROXY_LOOP_REPO"] = loop_repo
     env["COLAB_PROXY_ENDPOINT_KEYS_SEED"] = json.dumps(endpoint_keys or [], ensure_ascii=False)
     proc = subprocess.Popen(
         [sys.executable, "-u", str(PROXY_SCRIPT), str(listen_port), str(backend_port)],
@@ -3549,6 +3610,8 @@ def main() -> int:
         model_alias,
         backend_model,
         endpoint_keys=cfg.get("endpoint_keys") or [],
+        model_repo=cfg["model_repo"],
+        loop_repo=meta.get("loop_repo", ""),
     )
     public_url = start_tunnel(cfg)
 
